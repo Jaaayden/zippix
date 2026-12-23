@@ -1,0 +1,17 @@
+[package]
+name = "zippix-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line batch image compressor for Zippix"
+
+[[bin]]
+name = "zippix"
+path = "src/main.rs"
+
+[dependencies]
+zippix-core = { path = "../core" }
+clap = { version = "4.6.10", features = ["derive"] }
+rayon = "1.12.0"
+walkdir = "3.1.1"
+tempfile = "3.27.0"

@@ -1,0 +1,142 @@
+import { APP_VERSION } from './index';
+import type {
+  AppSettings,
+  EngineCompressOptions,
+  ImageFormat,
+  ImageTask,
+  PlatformCapabilities,
+  PreviewData,
+  SaveMode,
+  UpdateInfo,
+  UpdateProgress,
+} from '../types';
+
+export interface ScannedFile {
+  path: string;
+  name: string;
+  relativePath: string | null;
+  size: number;
+  format: ImageFormat;
+}
+
+export type DesktopBatchEvent =
+  | { event: 'started'; data: { id: string } }
+  | {
+      event: 'completed';
+      data: {
+        id: string;
+        outputPath: string;
+        outputName: string;
+        outputSize: number;
+        outputFormat: ImageFormat;
+        originalWidth: number;
+        originalHeight: number;
+        outputWidth: number;
+        outputHeight: number;
+        elapsedMs: number;
+        skippedNoSavings: boolean;
+        note: string | null;
+      };
+    }
+  | { event: 'failed'; data: { id: string; error: string } }
+  | { event: 'cancelled'; data: { id: string } }
+  | { event: 'finished'; data: { batchId: string } };
+
+export interface DesktopOutputConfig {
+  mode: SaveMode;
+  customDir: string | null;
+  suffix: string;
+}
+
+export async function getDesktopCapabilities(): Promise<PlatformCapabilities> {
+  return {
+    isDesktop: false,
+    heicDecode: true,
+    heicEncode: false,
+    animatedWebp: false,
+    cpuCount: navigator.hardwareConcurrency || 4,
+    supportsDirectoryPicker: 'showDirectoryPicker' in window,
+  };
+}
+
+export async function loadDesktopSettings(): Promise<AppSettings> {
+  return {
+    theme: 'system',
+    suffix: '-zippix',
+    threads: 0,
+    preserveExif: false,
+    autoCheckUpdate: true,
+    autoDownloadUpdate: false,
+    skippedVersion: null,
+  };
+}
+
+export async function saveDesktopSettings(_settings: AppSettings): Promise<void> {}
+
+export async function scanDesktopPaths(_paths: string[]): Promise<ScannedFile[]> {
+  return [];
+}
+
+export async function pickDesktopFiles(): Promise<string[]> {
+  return [];
+}
+
+export async function pickDesktopDirectory(): Promise<string | null> {
+  return null;
+}
+
+export async function startDesktopBatch(
+  _batchId: string,
+  _tasks: ImageTask[],
+  _options: EngineCompressOptions,
+  _outputConfig: DesktopOutputConfig,
+  _threads: number,
+  _onEvent: (event: DesktopBatchEvent) => void
+): Promise<void> {}
+
+export async function cancelDesktopBatch(_batchId: string): Promise<void> {}
+
+export async function clearDesktopSessionBackups(): Promise<void> {}
+
+export async function revealInFolder(_path: string): Promise<void> {}
+
+export async function readDesktopThumbnail(_path: string): Promise<string | null> {
+  return null;
+}
+
+export async function readDesktopPreview(
+  _originalPath: string,
+  _outputPath: string
+): Promise<PreviewData> {
+  return { originalUrl: '', compressedUrl: '', cleanup: () => {} };
+}
+
+export async function listenDesktopDragDrop(_callbacks: {
+  onEnter: () => void;
+  onLeave: () => void;
+  onDrop: (paths: string[]) => void;
+}): Promise<() => void> {
+  return () => {};
+}
+
+export interface DesktopUpdateHandle {
+  info: UpdateInfo;
+  download: (onProgress: (p: UpdateProgress) => void) => Promise<void>;
+  install: () => Promise<void>;
+  downloadAndInstall: (onProgress: (p: UpdateProgress) => void) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+export async function getDesktopAppVersion(): Promise<string> {
+  return APP_VERSION;
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export async function checkDesktopUpdate(): Promise<DesktopUpdateHandle | null> {
+  return null;
+}
+
+export async function relaunchDesktopApp(): Promise<void> {}

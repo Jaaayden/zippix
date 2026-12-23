@@ -1,0 +1,46 @@
+[package]
+name = "zippix-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core high-performance image compression & conversion engine for Zippix"
+
+[features]
+default = ["native"]
+native = ["parallel", "native-webp", "native-oxipng", "native-avif-decode", "native-heic-macos", "ravif-asm"]
+parallel = [
+    "dep:rayon",
+    "imagequant/threads",
+    "oxipng?/parallel",
+    "ravif/threading",
+]
+native-webp = ["dep:webp"]
+native-oxipng = ["dep:oxipng"]
+native-avif-decode = ["dep:avif-decode"]
+native-heic-macos = []
+ravif-asm = ["ravif/asm"]
+heic-libheif = ["dep:libheif-rs"]
+
+[dependencies]
+thiserror = "2.0.24"
+serde = { version = "1.0.230", features = ["derive"] }
+kamadak-exif = "0.6.2"
+fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5.18", default-features = false, features = ["x86", "neon", "std", "scaled"] }
+mozjpeg-rs = { version = "0.10.0", default-features = false, features = ["fast-yuv", "imgref"] }
+png = "0.18.1"
+imagequant = { version = "4.4.1", default-features = false }
+image-webp = "0.2.5"
+ravif = { version = "0.13.0", default-features = false }
+gif = "0.14.2"
+resvg = "0.51.0"
+usvg = "0.51.0"
+roxmltree = "0.21.3"
+rgb = "0.8"
+
+# Optional native-only / feature-gated dependencies
+rayon = { version = "1.12.0", optional = true }
+webp = { version = "0.3.1", default-features = false, optional = true }
+oxipng = { version = "10.2.1", default-features = false, optional = true }
+avif-decode = { version = "3.0.0", default-features = false, optional = true }
+libheif-rs = { version = "3.1.0", default-features = false, features = ["v1_17"], optional = true }

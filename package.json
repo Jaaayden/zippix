@@ -1,0 +1,45 @@
+{
+  "name": "zippix",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zippix (疾压) — Fast, lightweight, open-source cross-platform & browser-local batch image compressor and converter",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "dev": "vite",
+    "dev:web": "vite --mode web",
+    "build": "vite build",
+    "build:web": "vite build --mode web",
+    "build:wasm": "wasm-pack build crates/wasm --target web --release --out-dir ../../src/wasm-pkg",
+    "typecheck": "tsc --noEmit",
+    "preview:web": "vite preview --outDir dist-web",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "tauri:build:unsigned": "tauri build --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'"
+  },
+  "dependencies": {
+    "@jsquash/webp": "^1.5.0",
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
+    "@tauri-apps/plugin-opener": "^2.2.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
+    "fflate": "^0.8.2",
+    "libheif-js": "^1.19.8",
+    "lucide-react": "^0.487.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.17",
+    "@tauri-apps/cli": "^2.5.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.17",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.3",
+    "vite-plugin-pwa": "^0.21.2"
+  }
+}

@@ -1,0 +1,26 @@
+# Rust & Cargo
+/target
+**/target
+Cargo.lock
+
+# Node / Web
+node_modules
+dist
+dist-web
+src/wasm-pkg
+*.local
+
+# Tauri
+src-tauri/gen
+src-tauri/target
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.log
+
+# Benchmark temp
+/tmp-bench
