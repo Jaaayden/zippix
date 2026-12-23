@@ -7,7 +7,7 @@ description = "Zippix (疾压) — Desktop application powered by Tauri v2"
 
 [lib]
 name = "zippix_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = []
