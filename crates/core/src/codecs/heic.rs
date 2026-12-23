@@ -23,9 +23,11 @@ pub fn capabilities() -> (bool, bool) {
 fn macos_unused_libheif_caps() -> (bool, bool) {
     use libheif_rs::{CompressionFormat, LibHeif};
     let lib = LibHeif::new();
-    let has_dec = lib.decoder_descriptors(Some(CompressionFormat::Hevc)).len() > 0;
-    let has_enc = lib.encoder_descriptors(1, Some(CompressionFormat::Hevc), None).len() > 0;
-    (has_dec, has_enc)
+    let has_dec = !lib
+        .decoder_descriptors(1, Some(CompressionFormat::Hevc))
+        .is_empty();
+    // Non-macOS currently supports HEIC decoding only (Scheme A).
+    (has_dec, false)
 }
 
 #[cfg(all(target_os = "macos", feature = "native-heic-macos"))]
@@ -33,14 +35,15 @@ pub use macos_imageio::{decode, encode};
 
 #[cfg(all(not(target_os = "macos"), feature = "heic-libheif"))]
 pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
-    use libheif_rs::{ColorSpace, HeifContext, RgbChroma};
+    use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+    let lib = LibHeif::new();
     let ctx = HeifContext::read_from_bytes(input)
         .map_err(|e| ZippixError::Decode(format!("HEIC 解析失败：{e}")))?;
     let handle = ctx
         .primary_image_handle()
         .map_err(|e| ZippixError::Decode(format!("HEIC 读取主图失败：{e}")))?;
-    let image = handle
-        .decode(ColorSpace::Rgb(RgbChroma::Rgba), None)
+    let image = lib
+        .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
         .map_err(|e| ZippixError::Decode(format!("HEIC 解码失败：{e}")))?;
     let plane = image
         .planes()
