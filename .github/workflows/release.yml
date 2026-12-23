@@ -46,9 +46,6 @@ jobs:
           - platform: macos-latest
             args: --target aarch64-apple-darwin
             features: ''
-          - platform: macos-latest
-            args: --target x86_64-apple-darwin
-            features: ''
           - platform: ubuntu-24.04
             args: ''
             features: '--features heic-libheif'
@@ -71,7 +68,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -80,10 +77,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libheif-dev pkg-config nasm
-
-      - name: Install macOS x86_64 nasm
-        if: matrix.platform == 'macos-latest' && contains(matrix.args, 'x86_64')
-        run: brew install nasm
 
       - name: Install Windows dependencies (nasm & libheif via vcpkg)
         if: matrix.platform == 'windows-latest'
