@@ -31,7 +31,27 @@ jobs:
           if RELEASE_ID=$(gh release view "$TAG" --json databaseId --jq .databaseId 2>/dev/null) && [ -n "$RELEASE_ID" ]; then
             echo "Found existing release $TAG (id=$RELEASE_ID)"
           else
-            gh release create "$TAG" --draft --title "Zippix $TAG" --notes "See the assets below to download Zippix for macOS, Windows, and Linux."
+            printf '%s\n' \
+              "## Downloads — Zippix ${TAG}" \
+              "" \
+              "| Platform | Desktop Installer | Standalone CLI |" \
+              "| :--- | :--- | :--- |" \
+              "| **macOS (Apple Silicon)** | \`Zippix_*_aarch64.dmg\` | \`zippix-${TAG}-aarch64-apple-darwin.tar.gz\` |" \
+              "| **Windows (x64)** | \`Zippix_*_x64-setup.exe\` / \`.msi\` | \`zippix-${TAG}-x86_64-pc-windows-msvc.zip\` |" \
+              "| **Linux (x64)** | \`.deb\` / \`.rpm\` / \`.AppImage\` | \`zippix-${TAG}-x86_64-unknown-linux-gnu.tar.gz\` |" \
+              "| **Browser (No Install)** | [Launch Web PWA](https://jaaayden.github.io/zippix/) | — |" \
+              "" \
+              "> [!NOTE]" \
+              "> The macOS build is not notarized with an Apple Developer certificate. If Gatekeeper blocks first launch, move \`Zippix.app\` to \`/Applications\` and run:" \
+              "> \`\`\`bash" \
+              "> xattr -cr /Applications/Zippix.app" \
+              "> \`\`\`" \
+              "" \
+              "### Verification & Updates" \
+              "- Desktop releases include signed updater artifacts (\`latest.json\` + \`.sig\`) for in-app updates." \
+              "- All image processing runs 100% locally with zero uploads." \
+              > /tmp/release-notes.md
+            gh release create "$TAG" --draft --title "Zippix $TAG" --notes-file /tmp/release-notes.md
             RELEASE_ID=$(gh release view "$TAG" --json databaseId --jq .databaseId)
           fi
           echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
@@ -46,12 +66,15 @@ jobs:
           - platform: macos-latest
             args: --target aarch64-apple-darwin
             features: ''
+            cli_target: aarch64-apple-darwin
           - platform: ubuntu-24.04
             args: ''
             features: '--features heic-libheif'
+            cli_target: x86_64-unknown-linux-gnu
           - platform: windows-latest
             args: ''
             features: '--features heic-libheif'
+            cli_target: x86_64-pc-windows-msvc
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -108,6 +131,36 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }} ${{ matrix.features }}
+
+      - name: Build and upload CLI archive (macOS / Linux)
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+          CLI_TARGET: ${{ matrix.cli_target }}
+        run: |
+          cargo build --release -p zippix-cli ${{ matrix.args }} ${{ matrix.features }}
+          if [ "${{ matrix.platform }}" = "macos-latest" ]; then
+            BIN="target/${CLI_TARGET}/release/zippix"
+          else
+            BIN="target/release/zippix"
+          fi
+          ARCHIVE="zippix-${TAG}-${CLI_TARGET}.tar.gz"
+          tar -czf "$ARCHIVE" -C "$(dirname "$BIN")" "$(basename "$BIN")"
+          gh release upload "$TAG" "$ARCHIVE" --clobber
+
+      - name: Build and upload CLI archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+          CLI_TARGET: ${{ matrix.cli_target }}
+        run: |
+          cargo build --release -p zippix-cli ${{ matrix.features }}
+          $archive = "zippix-$env:TAG-$env:CLI_TARGET.zip"
+          Compress-Archive -Path "target\release\zippix.exe" -DestinationPath $archive -Force
+          gh release upload $env:TAG $archive --clobber
 
   publish-release:
     needs: [create-release, build]

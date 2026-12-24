@@ -47,10 +47,12 @@ export function getWebCapabilities(): PlatformCapabilities {
 
 export function loadWebSettings(): AppSettings {
   return {
+    lang: 'en',
     theme: 'system',
     suffix: '-zippix',
     threads: 0,
     preserveExif: false,
+    preserveIcc: true,
     autoCheckUpdate: true,
     autoDownloadUpdate: false,
     skippedVersion: null,
@@ -93,5 +95,6 @@ export async function pickWebDirectory(): Promise<FileSystemDirectoryHandle | nu
 export async function writeFileToDirectory(
   _dirHandle: FileSystemDirectoryHandle,
   _fileName: string,
-  _bytes: Uint8Array
+  _bytes: Uint8Array,
+  _relativePath?: string
 ): Promise<void> {}

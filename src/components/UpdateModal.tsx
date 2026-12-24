@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,7 +10,8 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { UpdateState } from '../types';
+import { useI18n } from '../i18n';
+import type { Language, UpdateState } from '../types';
 import { formatBytes } from '../utils/format';
 
 interface UpdateModalProps {
@@ -23,11 +25,11 @@ interface UpdateModalProps {
   onOpenReleases: () => void;
 }
 
-function formatReleaseDate(raw?: string): string | null {
+function formatReleaseDate(raw: string | undefined, lang: Language): string | null {
   if (!raw) return null;
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return null;
-  return d.toLocaleDateString('zh-CN', {
+  return d.toLocaleDateString(lang === 'zh-CN' ? 'zh-CN' : 'en-US', {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -44,18 +46,31 @@ export function UpdateModal({
   onSkipVersion,
   onOpenReleases,
 }: UpdateModalProps) {
+  const { lang, dict } = useI18n();
+  const isBusy =
+    updateState.status === 'downloading' || updateState.status === 'installing';
+
+  useEffect(() => {
+    if (!open || isBusy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, isBusy, onClose]);
+
   if (!open) return null;
 
   const { status, info, progress, error } = updateState;
   const currentVersion = info?.currentVersion || appVersion;
   const nextVersion = info?.version ?? '';
-  const releaseDate = formatReleaseDate(info?.date);
-  const isBusy = status === 'downloading' || status === 'installing';
+  const releaseDate = formatReleaseDate(info?.date, lang);
   const isReady = status === 'ready';
   const isError = status === 'error';
   const showProgress =
     status === 'downloading' || status === 'installing' || status === 'ready';
-  const percent = isReady || status === 'installing' ? 100 : (progress?.percent ?? null);
+  const percent =
+    isReady || status === 'installing' ? 100 : (progress?.percent ?? null);
 
   return (
     <div
@@ -99,12 +114,12 @@ export function UpdateModal({
             <div>
               <h2 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {isReady
-                  ? '更新已就绪'
+                  ? dict.updateModal.readyTitle
                   : isError
-                    ? '更新失败'
+                    ? dict.updateModal.errorTitle
                     : status === 'installing'
-                      ? '正在安装更新…'
-                      : '发现新版本'}
+                      ? dict.updateModal.installingTitle
+                      : dict.updateModal.availableTitle}
               </h2>
               {nextVersion && (
                 <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px]">
@@ -130,7 +145,7 @@ export function UpdateModal({
             disabled={isBusy}
             className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{ color: 'var(--text-secondary)' }}
-            aria-label="关闭"
+            aria-label={dict.app.close}
           >
             <X className="h-4 w-4" />
           </button>
@@ -140,7 +155,7 @@ export function UpdateModal({
         {info && (
           <div className="mb-4">
             <div className="mb-1.5 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-              更新说明
+              {dict.updateModal.releaseNotes}
             </div>
             <div
               className="max-h-44 overflow-y-auto rounded-xl border p-3 text-xs leading-relaxed whitespace-pre-wrap"
@@ -150,7 +165,7 @@ export function UpdateModal({
                 color: 'var(--text-primary)',
               }}
             >
-              {info.body?.trim() || '包含性能优化与问题修复，建议更新至最新版本。'}
+              {info.body?.trim() || dict.updateModal.defaultNotes}
             </div>
           </div>
         )}
@@ -161,13 +176,13 @@ export function UpdateModal({
             <div className="flex items-center justify-between text-xs">
               <span style={{ color: 'var(--text-secondary)' }}>
                 {status === 'installing'
-                  ? '正在安装并准备重启应用…'
+                  ? dict.updateModal.statusInstalling
                   : isReady
-                    ? '安装包已下载完成，点击重启即可完成更新'
-                    : '正在下载更新包…'}
+                    ? dict.updateModal.statusReady
+                    : dict.updateModal.statusDownloading}
               </span>
               <span className="font-mono text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                {percent !== null ? `${percent}%` : '下载中'}
+                {percent !== null ? `${percent}%` : dict.updateModal.downloadingShort}
               </span>
             </div>
             <div
@@ -188,7 +203,7 @@ export function UpdateModal({
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                 {progress.total
                   ? `${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}`
-                  : `已下载 ${formatBytes(progress.downloaded)}`}
+                  : dict.updateModal.downloadedProgress(formatBytes(progress.downloaded))}
               </div>
             )}
           </div>
@@ -204,7 +219,7 @@ export function UpdateModal({
             }}
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>当前有压缩任务正在进行，立即重启将中断未完成任务。</span>
+            <span>{dict.updateModal.runningWarning}</span>
           </div>
         )}
 
@@ -228,7 +243,7 @@ export function UpdateModal({
               style={{ color: 'var(--accent)' }}
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              前往 GitHub Releases 手动下载
+              {dict.updateModal.manualDownload}
             </button>
           </div>
         )}
@@ -243,7 +258,7 @@ export function UpdateModal({
                 className="cursor-pointer rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-muted)' }}
               >
-                跳过此版本
+                {dict.updateModal.skipVersion}
               </button>
             )}
           </div>
@@ -259,7 +274,7 @@ export function UpdateModal({
                 color: 'var(--text-secondary)',
               }}
             >
-              {isError ? '关闭' : '稍后再说'}
+              {isError ? dict.updateModal.close : dict.updateModal.later}
             </button>
 
             {info && (
@@ -273,17 +288,19 @@ export function UpdateModal({
                 {status === 'installing' || status === 'downloading' ? (
                   <>
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    {status === 'installing' ? '正在重启…' : '下载中…'}
+                    {status === 'installing'
+                      ? dict.updateModal.restarting
+                      : dict.updateModal.downloading}
                   </>
                 ) : isReady ? (
                   <>
                     <RefreshCw className="h-3.5 w-3.5" />
-                    立即重启更新
+                    {dict.updateModal.restartNow}
                   </>
                 ) : (
                   <>
                     <Download className="h-3.5 w-3.5" />
-                    {isError ? '重试更新' : '立即更新并重启'}
+                    {isError ? dict.updateModal.retry : dict.updateModal.updateNow}
                   </>
                 )}
               </button>

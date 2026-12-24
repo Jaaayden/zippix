@@ -8,8 +8,19 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
+import { localizeNote, useI18n } from '../i18n';
 import type { ImageTask } from '../types';
 import { formatBytes, formatLabel, formatRatio } from '../utils/format';
+
+export const TASK_ROW_HEIGHT = 60;
+
+function extractRelativeDir(relativePath?: string): string | null {
+  if (!relativePath) return null;
+  const normalized = relativePath.replace(/\\/g, '/');
+  const slash = normalized.lastIndexOf('/');
+  if (slash <= 0) return null;
+  return normalized.slice(0, slash);
+}
 
 interface TaskRowProps {
   task: ImageTask;
@@ -32,6 +43,7 @@ export const TaskRow = React.memo(function TaskRow({
   onRecompress,
   onRemove,
 }: TaskRowProps) {
+  const { dict } = useI18n();
   const ratio =
     task.outputSize != null
       ? formatRatio(task.originalSize, task.outputSize)
@@ -40,10 +52,12 @@ export const TaskRow = React.memo(function TaskRow({
     (task.status === 'done' || task.status === 'skipped') &&
     ((isDesktop && task.sourcePath && task.outputPath) ||
       (!isDesktop && task.file && task.outputBytes));
+  const noteText = localizeNote(task.note, dict);
+  const relativeDir = extractRelativeDir(task.relativePath);
 
   return (
     <div
-      className="flex items-center gap-3 rounded-xl border px-3 py-2 transition-colors"
+      className="flex h-[60px] items-center gap-3 rounded-xl border px-3 transition-colors"
       style={{
         background: 'var(--bg-surface)',
         borderColor: 'var(--border-color)',
@@ -73,8 +87,22 @@ export const TaskRow = React.memo(function TaskRow({
 
       {/* Name & meta */}
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        <div
+          className="flex items-center gap-2"
+          title={task.relativePath || task.sourcePath || task.name}
+        >
           <span className="truncate text-sm font-medium">{task.name}</span>
+          {relativeDir && (
+            <span
+              className="max-w-[40%] shrink truncate rounded px-1.5 py-0.5 text-[10px]"
+              style={{
+                background: 'var(--bg-subtle)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              {relativeDir}
+            </span>
+          )}
           {task.outputFormat && task.outputFormat !== task.inputFormat && (
             <span
               className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
@@ -88,15 +116,15 @@ export const TaskRow = React.memo(function TaskRow({
           )}
         </div>
         <div
-          className="mt-0.5 flex flex-wrap items-center gap-2 text-xs"
+          className="mt-0.5 flex items-center gap-2 overflow-hidden whitespace-nowrap text-xs"
           style={{ color: 'var(--text-secondary)' }}
         >
-          <span>{formatBytes(task.originalSize)}</span>
+          <span className="shrink-0">{formatBytes(task.originalSize)}</span>
           {task.outputSize != null && (
             <>
-              <span>→</span>
+              <span className="shrink-0">→</span>
               <span
-                className="font-medium"
+                className="shrink-0 font-medium"
                 style={{ color: 'var(--text-primary)' }}
               >
                 {formatBytes(task.outputSize)}
@@ -104,20 +132,22 @@ export const TaskRow = React.memo(function TaskRow({
             </>
           )}
           {task.outputWidth && task.outputHeight && (
-            <span style={{ color: 'var(--text-muted)' }}>
+            <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
               {task.outputWidth}×{task.outputHeight}
             </span>
           )}
           {task.elapsedMs != null && (
-            <span style={{ color: 'var(--text-muted)' }}>
+            <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>
               {task.elapsedMs} ms
             </span>
           )}
-          {task.note && (
-            <span style={{ color: 'var(--warning)' }}>{task.note}</span>
+          {noteText && (
+            <span className="truncate" style={{ color: 'var(--warning)' }} title={noteText}>
+              {noteText}
+            </span>
           )}
           {task.error && (
-            <span className="truncate" style={{ color: 'var(--danger)' }}>
+            <span className="truncate" style={{ color: 'var(--danger)' }} title={task.error}>
               {task.error}
             </span>
           )}
@@ -134,12 +164,12 @@ export const TaskRow = React.memo(function TaskRow({
         )}
         {task.status === 'pending' && (
           <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            等待中
+            {dict.row.waiting}
           </span>
         )}
         {task.status === 'cancelled' && (
           <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            已取消
+            {dict.row.cancelled}
           </span>
         )}
         {task.status === 'skipped' && (
@@ -150,7 +180,7 @@ export const TaskRow = React.memo(function TaskRow({
               color: 'var(--text-secondary)',
             }}
           >
-            已是最优
+            {dict.row.optimal}
           </span>
         )}
         {task.status === 'done' && ratio && (
@@ -160,9 +190,7 @@ export const TaskRow = React.memo(function TaskRow({
               background: ratio.saved
                 ? 'var(--success-soft)'
                 : 'var(--bg-subtle)',
-              color: ratio.saved
-                ? 'var(--success)'
-                : 'var(--text-secondary)',
+              color: ratio.saved ? 'var(--success)' : 'var(--text-secondary)',
             }}
           >
             <CheckCircle2 className="h-3 w-3" />
@@ -177,7 +205,7 @@ export const TaskRow = React.memo(function TaskRow({
               color: 'var(--danger)',
             }}
           >
-            失败
+            {dict.row.failed}
           </span>
         )}
       </div>
@@ -188,7 +216,7 @@ export const TaskRow = React.memo(function TaskRow({
           <button
             type="button"
             onClick={() => onCompare(task)}
-            title="前后对比"
+            title={dict.row.compare}
             className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
@@ -199,7 +227,7 @@ export const TaskRow = React.memo(function TaskRow({
           <button
             type="button"
             onClick={() => onReveal(task.outputPath!)}
-            title="在文件夹中显示"
+            title={dict.row.reveal}
             className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
@@ -210,7 +238,7 @@ export const TaskRow = React.memo(function TaskRow({
           <button
             type="button"
             onClick={() => onDownload(task)}
-            title="下载"
+            title={dict.row.download}
             className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
@@ -221,7 +249,7 @@ export const TaskRow = React.memo(function TaskRow({
           type="button"
           onClick={() => onRecompress(task)}
           disabled={isRunning}
-          title="再次压缩"
+          title={dict.row.recompress}
           className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-40"
           style={{ color: 'var(--text-secondary)' }}
         >
@@ -230,7 +258,7 @@ export const TaskRow = React.memo(function TaskRow({
         <button
           type="button"
           onClick={() => onRemove(task.id)}
-          title="移除"
+          title={dict.row.remove}
           className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >

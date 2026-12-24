@@ -446,3 +446,319 @@ fn macos_heic_roundtrip() {
     assert_eq!(jpg.output_format, ImageFormat::Jpeg);
     assert_eq!((jpg.output_width, jpg.output_height), (128, 96));
 }
+
+fn make_test_tiff_exif(orientation: u16, make: &str) -> Vec<u8> {
+    let mut make_bytes = make.as_bytes().to_vec();
+    make_bytes.push(0); // null terminator
+    let mut tiff = Vec::new();
+    // Little-endian TIFF header
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+    // IFD0: 2 entries (0x010F Make, 0x0112 Orientation)
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    let data_offset = (8 + 2 + 2 * 12 + 4) as u32;
+    // Entry 0: Make (0x010F), ASCII (2)
+    tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&(make_bytes.len() as u32).to_le_bytes());
+    if make_bytes.len() <= 4 {
+        let mut inline = [0u8; 4];
+        inline[..make_bytes.len()].copy_from_slice(&make_bytes);
+        tiff.extend_from_slice(&inline);
+    } else {
+        tiff.extend_from_slice(&data_offset.to_le_bytes());
+    }
+    // Entry 1: Orientation (0x0112), SHORT (3), count 1
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    // Next IFD offset = 0
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    if make_bytes.len() > 4 {
+        tiff.extend_from_slice(&make_bytes);
+    }
+    tiff
+}
+
+fn make_synthetic_srgb_icc() -> Vec<u8> {
+    // Minimal 128-byte+ ICC header with valid magic 'acsp', RGB data space, and Display tag
+    let mut icc = vec![0u8; 128 + 16];
+    let len = icc.len() as u32;
+    icc[0..4].copy_from_slice(&len.to_be_bytes());
+    icc[12..16].copy_from_slice(b"mntr"); // Device class: Display
+    icc[16..20].copy_from_slice(b"RGB "); // Color space: RGB
+    icc[20..24].copy_from_slice(b"XYZ "); // PCS: XYZ
+    icc[36..40].copy_from_slice(b"acsp"); // ICC signature
+    icc[68..72].copy_from_slice(&0x0000_f6d6u32.to_be_bytes()); // D50 X
+    icc[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // D50 Y
+    icc[76..80].copy_from_slice(&0x0000_d32du32.to_be_bytes()); // D50 Z
+    // Tag count = 0 (at offset 128)
+    icc[128..132].copy_from_slice(&0u32.to_be_bytes());
+    icc
+}
+
+fn read_exif_make_and_orientation(bytes: &[u8]) -> Option<(Option<String>, Option<u16>)> {
+    let reader = exif::Reader::new();
+    let data = reader.read_from_container(&mut Cursor::new(bytes)).ok()?;
+    let make = data
+        .get_field(exif::Tag::Make, exif::In::PRIMARY)
+        .map(|f| f.display_value().to_string().trim_matches('"').to_string());
+    let orient = data
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .map(|v| v as u16);
+    Some((make, orient))
+}
+
+#[test]
+fn exif_reinjected_with_orientation_reset_and_icc_preserved() {
+    let img = make_gradient_rgba(120, 80, false);
+    let exif_raw = make_test_tiff_exif(6, "ZippixCam");
+    let icc_raw = make_synthetic_srgb_icc();
+
+    let src_jpg = zippix_core::codecs::jpeg::encode_with_meta(
+        &img,
+        92,
+        &zippix_core::EncodeMetadata {
+            exif: Some(exif_raw.clone()),
+            icc_profile: Some(icc_raw.clone()),
+        },
+    )
+    .unwrap();
+
+    // 1. Default options: preserve_exif=false, preserve_icc=true
+    let jpg_default = compress_bytes(&src_jpg, Some("p.jpg"), &CompressOptions::default()).unwrap();
+    assert_eq!((jpg_default.output_width, jpg_default.output_height), (80, 120));
+    assert!(read_exif_make_and_orientation(&jpg_default.bytes).is_none());
+    assert_eq!(
+        zippix_core::metadata::extract_icc_profile(&jpg_default.bytes, Some("p.jpg")),
+        Some(icc_raw.clone())
+    );
+
+    // 2. preserve_exif=true, preserve_icc=false across JPEG / PNG / WebP / AVIF
+    let keep_exif_strip_icc = CompressOptions {
+        mode: CompressionMode::Strength { value: 2 },
+        preserve_exif: true,
+        preserve_icc: false,
+        ..Default::default()
+    };
+
+    let out_jpg = compress_bytes(
+        &src_jpg,
+        Some("p.jpg"),
+        &CompressOptions {
+            target_format: TargetFormat::Jpeg,
+            ..keep_exif_strip_icc.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!((out_jpg.output_width, out_jpg.output_height), (80, 120));
+    let (make, orient) = read_exif_make_and_orientation(&out_jpg.bytes).expect("JPEG EXIF");
+    assert_eq!(make.as_deref(), Some("ZippixCam"));
+    assert_eq!(orient, Some(1), "Orientation must be reset to 1");
+    assert!(zippix_core::metadata::extract_icc_profile(&out_jpg.bytes, Some("p.jpg")).is_none());
+
+    let out_png = compress_bytes(
+        &src_jpg,
+        Some("p.jpg"),
+        &CompressOptions {
+            target_format: TargetFormat::Png,
+            preserve_exif: true,
+            preserve_icc: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((out_png.output_width, out_png.output_height), (80, 120));
+    let (make, orient) = read_exif_make_and_orientation(&out_png.bytes).expect("PNG EXIF");
+    assert_eq!(make.as_deref(), Some("ZippixCam"));
+    assert_eq!(orient, Some(1));
+    assert_eq!(
+        zippix_core::metadata::extract_icc_profile(&out_png.bytes, Some("p.png")),
+        Some(icc_raw.clone())
+    );
+
+    let out_webp = compress_bytes(
+        &src_jpg,
+        Some("p.jpg"),
+        &CompressOptions {
+            target_format: TargetFormat::Webp,
+            preserve_exif: true,
+            preserve_icc: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((out_webp.output_width, out_webp.output_height), (80, 120));
+    let (make, orient) = read_exif_make_and_orientation(&out_webp.bytes).expect("WebP EXIF");
+    assert_eq!(make.as_deref(), Some("ZippixCam"));
+    assert_eq!(orient, Some(1));
+    assert_eq!(
+        zippix_core::metadata::extract_icc_profile(&out_webp.bytes, Some("p.webp")),
+        Some(icc_raw.clone())
+    );
+
+    let out_avif = compress_bytes(
+        &src_jpg,
+        Some("p.jpg"),
+        &CompressOptions {
+            target_format: TargetFormat::Avif,
+            preserve_exif: true,
+            preserve_icc: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((out_avif.output_width, out_avif.output_height), (80, 120));
+    let (make, orient) = read_exif_make_and_orientation(&out_avif.bytes).expect("AVIF EXIF");
+    assert_eq!(make.as_deref(), Some("ZippixCam"));
+    assert_eq!(orient, Some(1));
+
+    // 3. PNG strength 0 lossless path with Orientation=6 must rotate upright & reset orientation
+    let png_s0 = compress_bytes(
+        &out_png.bytes,
+        Some("p.png"),
+        &CompressOptions {
+            target_format: TargetFormat::Png,
+            mode: CompressionMode::Strength { value: 0 },
+            preserve_exif: true,
+            preserve_icc: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (make, orient) = read_exif_make_and_orientation(&png_s0.bytes).expect("PNG s0 EXIF");
+    assert_eq!(make.as_deref(), Some("ZippixCam"));
+    assert_eq!(orient, Some(1));
+    assert!(zippix_core::metadata::extract_icc_profile(&png_s0.bytes, Some("p.png")).is_none());
+
+    // PNG with Orientation=6 directly should rotate even on strength 0
+    let oriented_png = zippix_core::codecs::png::encode_rgba_lossless_with_meta(
+        &img,
+        &zippix_core::EncodeMetadata {
+            exif: Some(exif_raw),
+            icc_profile: Some(icc_raw),
+        },
+    )
+    .unwrap();
+    let rotated_png = compress_bytes(
+        &oriented_png,
+        Some("rot.png"),
+        &CompressOptions {
+            target_format: TargetFormat::Png,
+            mode: CompressionMode::Strength { value: 0 },
+            preserve_exif: true,
+            preserve_icc: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((rotated_png.output_width, rotated_png.output_height), (80, 120));
+    let (_, orient) = read_exif_make_and_orientation(&rotated_png.bytes).expect("Rotated PNG EXIF");
+    assert_eq!(orient, Some(1));
+}
+
+#[cfg(all(target_os = "macos", feature = "native-heic-macos"))]
+#[test]
+fn macos_heic_preserves_exif_and_normalizes_orientation() {
+    let img = make_gradient_rgba(120, 80, false);
+    let exif_raw = make_test_tiff_exif(6, "ZippixCam");
+    let src_jpg = zippix_core::codecs::jpeg::encode_with_meta(
+        &img,
+        92,
+        &zippix_core::EncodeMetadata {
+            exif: Some(exif_raw),
+            icc_profile: None,
+        },
+    )
+    .unwrap();
+
+    let heic = compress_bytes(
+        &src_jpg,
+        Some("p.jpg"),
+        &CompressOptions {
+            target_format: TargetFormat::Heic,
+            mode: CompressionMode::Strength { value: 3 },
+            preserve_exif: true,
+            preserve_icc: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((heic.output_width, heic.output_height), (80, 120));
+    let (make, orient) = read_exif_make_and_orientation(&heic.bytes).expect("HEIC EXIF");
+    assert_eq!(make.as_deref(), Some("ZippixCam"));
+    assert_eq!(orient, Some(1));
+}
+
+#[test]
+fn gif_decode_first_frame_and_png_target_size_fast_probe() {
+    // Build a 2-frame animated GIF and verify decode_first_frame matches frame 1 dimensions
+    let mut gif_bytes = Vec::new();
+    {
+        let mut enc = gif::Encoder::new(&mut gif_bytes, 16, 12, &[255, 0, 0, 0, 0, 255]).unwrap();
+        let f1 = gif::Frame::from_indexed_pixels(16, 12, vec![0u8; 16 * 12], None);
+        let f2 = gif::Frame::from_indexed_pixels(16, 12, vec![1u8; 16 * 12], None);
+        enc.write_frame(&f1).unwrap();
+        enc.write_frame(&f2).unwrap();
+    }
+    let first = zippix_core::codecs::gif::decode_first_frame(&gif_bytes).unwrap();
+    assert_eq!((first.width, first.height), (16, 12));
+    assert_eq!(&first.rgba[0..4], &[255, 0, 0, 255]);
+
+    // PNG target-size fast probe + final oxipng on a high-entropy RGBA image
+    let mut img = DecodedImage {
+        width: 240,
+        height: 180,
+        rgba: Vec::with_capacity(240 * 180 * 4),
+    };
+    let mut seed: u32 = 0x1234_5678;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = (seed >> 24) as u8;
+            let r = ((x * 255 / img.width) as u8).saturating_add(n / 6);
+            let g = ((y * 255 / img.height) as u8).saturating_add(n / 6);
+            let b = (((x + y) * 127 / (img.width + img.height)) as u8).saturating_add(n / 6);
+            let a = if x > 200 { 180 } else { 255 };
+            img.rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let raw = encode_raw_png(&img);
+    let target = (raw.len() as u64) * 2 / 3;
+    let fitted = compress_bytes(
+        &raw,
+        Some("noisy.png"),
+        &CompressOptions {
+            mode: CompressionMode::TargetSize { max_bytes: target },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        (fitted.bytes.len() as u64) <= target,
+        "PNG target {} exceeded: {} (raw {})",
+        target,
+        fitted.bytes.len(),
+        raw.len()
+    );
+    assert_eq!(detect_format(&fitted.bytes, None), Some(ImageFormat::Png));
+}
+
+#[test]
+fn resize_cow_borrows_when_no_resize_needed() {
+    let img = make_gradient_rgba(64, 48, false);
+    let cow = zippix_core::resize::resize_image_cow(&img, &ResizeOptions::default()).unwrap();
+    assert!(matches!(cow, std::borrow::Cow::Borrowed(_)));
+    let same = ResizeOptions {
+        width: Some(64),
+        height: Some(48),
+        keep_aspect_ratio: true,
+        mode: ResizeMode::Contain,
+    };
+    let cow2 = zippix_core::resize::resize_image_cow(&img, &same).unwrap();
+    assert!(matches!(cow2, std::borrow::Cow::Borrowed(_)));
+}

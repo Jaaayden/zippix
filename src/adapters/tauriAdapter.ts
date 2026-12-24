@@ -1,6 +1,8 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -80,17 +82,43 @@ export async function saveDesktopSettings(settings: AppSettings): Promise<void> 
   await invoke('save_settings', { settings });
 }
 
+export async function setDesktopWindowTitle(title: string): Promise<void> {
+  try {
+    await getCurrentWindow().setTitle(title);
+  } catch {
+    // ignore if window unavailable
+  }
+}
+
 export async function scanDesktopPaths(paths: string[]): Promise<ScannedFile[]> {
   return invoke<ScannedFile[]>('scan_paths', { paths });
 }
 
-export async function pickDesktopFiles(): Promise<string[]> {
+export async function takeDesktopPendingOpenPaths(): Promise<string[]> {
+  try {
+    return await invoke<string[]>('take_pending_open_paths');
+  } catch {
+    return [];
+  }
+}
+
+export async function listenDesktopOpenPaths(
+  onPaths: (paths: string[]) => void
+): Promise<() => void> {
+  return listen<string[]>('zippix://open-paths', (event) => {
+    if (Array.isArray(event.payload) && event.payload.length > 0) {
+      onPaths(event.payload);
+    }
+  });
+}
+
+export async function pickDesktopFiles(filterName = 'Images'): Promise<string[]> {
   const selected = await open({
     multiple: true,
     directory: false,
     filters: [
       {
-        name: '图片文件',
+        name: filterName,
         extensions: ['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'avif', 'heic', 'heif'],
       },
     ],

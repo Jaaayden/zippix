@@ -1,6 +1,7 @@
 use std::io::Cursor;
 
 use gif::{DisposalMethod, Encoder, Frame, Repeat};
+use rgb::FromSlice;
 
 use crate::resize::resize_image;
 use crate::{CompressOptions, CompressOutcome, CompressionMode, DecodedImage, ImageFormat, ZippixError};
@@ -15,7 +16,7 @@ fn decode_all_frames(input: &[u8]) -> Result<(u32, u32, Vec<ComposedFrame>, Repe
     opts.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = opts
         .read_info(Cursor::new(input))
-        .map_err(|e| ZippixError::Decode(format!("GIF 解码初始化失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("GIF decoder init failed: {e}")))?;
 
     let width = decoder.width() as u32;
     let height = decoder.height() as u32;
@@ -26,7 +27,7 @@ fn decode_all_frames(input: &[u8]) -> Result<(u32, u32, Vec<ComposedFrame>, Repe
 
     while let Some(frame) = decoder
         .read_next_frame()
-        .map_err(|e| ZippixError::Decode(format!("GIF 读取帧失败：{e}")))?
+        .map_err(|e| ZippixError::Decode(format!("GIF frame read failed: {e}")))?
     {
         let prev_canvas = if frame.dispose == DisposalMethod::Previous {
             Some(canvas.clone())
@@ -91,19 +92,56 @@ fn decode_all_frames(input: &[u8]) -> Result<(u32, u32, Vec<ComposedFrame>, Repe
     }
 
     if frames.is_empty() {
-        return Err(ZippixError::Decode("GIF 不包含任何图像帧".into()));
+        return Err(ZippixError::Decode("GIF contains no image frames".into()));
     }
 
     Ok((width, height, frames, repeat))
 }
 
 pub fn decode_first_frame(input: &[u8]) -> Result<DecodedImage, ZippixError> {
-    let (width, height, mut frames, _) = decode_all_frames(input)?;
-    let first = frames.remove(0);
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = opts
+        .read_info(Cursor::new(input))
+        .map_err(|e| ZippixError::Decode(format!("GIF decoder init failed: {e}")))?;
+
+    let width = decoder.width() as u32;
+    let height = decoder.height() as u32;
+    let Some(frame) = decoder
+        .read_next_frame()
+        .map_err(|e| ZippixError::Decode(format!("GIF frame read failed: {e}")))?
+    else {
+        return Err(ZippixError::Decode("GIF contains no image frames".into()));
+    };
+
+    let mut canvas = vec![0u8; (width as usize) * (height as usize) * 4];
+    let left = frame.left as usize;
+    let top = frame.top as usize;
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+
+    for y in 0..fh {
+        let cy = top + y;
+        if cy >= height as usize {
+            continue;
+        }
+        for x in 0..fw {
+            let cx = left + x;
+            if cx >= width as usize {
+                continue;
+            }
+            let src_idx = (y * fw + x) * 4;
+            let dst_idx = (cy * width as usize + cx) * 4;
+            if frame.buffer[src_idx + 3] > 0 {
+                canvas[dst_idx..dst_idx + 4].copy_from_slice(&frame.buffer[src_idx..src_idx + 4]);
+            }
+        }
+    }
+
     Ok(DecodedImage {
         width,
         height,
-        rgba: first.rgba,
+        rgba: canvas,
     })
 }
 
@@ -132,34 +170,28 @@ fn quantize_rgba_to_gif_frame(
     strength: u8,
 ) -> Result<Frame<'static>, ZippixError> {
     let (min_q, max_q, speed) = strength_to_gif_params(strength);
-    let pixels: Vec<imagequant::RGBA> = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| imagequant::RGBA::new(p[0], p[1], p[2], p[3]))
-        .collect();
 
     let mut liq = imagequant::new();
     liq.set_speed(speed)
-        .map_err(|e| ZippixError::Encode(format!("GIF 量化配置失败：{e}")))?;
+        .map_err(|e| ZippixError::Encode(format!("GIF quantizer config failed: {e}")))?;
     liq.set_quality(min_q, max_q)
-        .map_err(|e| ZippixError::Encode(format!("GIF 量化质量设置失败：{e}")))?;
+        .map_err(|e| ZippixError::Encode(format!("GIF quantizer quality failed: {e}")))?;
 
     let mut iq_img = liq
-        .new_image(pixels, width as usize, height as usize, 0.0)
-        .map_err(|e| ZippixError::Encode(format!("GIF 量化建图失败：{e}")))?;
+        .new_image_borrowed(rgba.as_rgba(), width as usize, height as usize, 0.0)
+        .map_err(|e| ZippixError::Encode(format!("GIF quantizer image failed: {e}")))?;
     let mut res = match liq.quantize(&mut iq_img) {
         Ok(r) => r,
         Err(_) => {
             liq.set_quality(0, max_q.max(40)).ok();
             liq.quantize(&mut iq_img)
-                .map_err(|e| ZippixError::Encode(format!("GIF 量化失败：{e}")))?
+                .map_err(|e| ZippixError::Encode(format!("GIF quantization failed: {e}")))?
         }
     };
     res.set_dithering_level(if strength == 0 { 0.9 } else { 0.7 }).ok();
     let (palette, indexed) = res
         .remapped(&mut iq_img)
-        .map_err(|e| ZippixError::Encode(format!("GIF 调色板映射失败：{e}")))?;
+        .map_err(|e| ZippixError::Encode(format!("GIF palette remap failed: {e}")))?;
 
     let mut flat_palette = Vec::with_capacity(palette.len() * 3);
     let mut transparent = None;
@@ -188,11 +220,11 @@ pub fn encode_single_frame(img: &DecodedImage, strength: u8) -> Result<Vec<u8>, 
     let mut out = Vec::new();
     {
         let mut encoder = Encoder::new(&mut out, img.width as u16, img.height as u16, &[])
-            .map_err(|e| ZippixError::Encode(format!("GIF 编码初始化失败：{e}")))?;
+            .map_err(|e| ZippixError::Encode(format!("GIF encoder init failed: {e}")))?;
         let frame = quantize_rgba_to_gif_frame(&img.rgba, img.width, img.height, 10, strength)?;
         encoder
             .write_frame(&frame)
-            .map_err(|e| ZippixError::Encode(format!("GIF 写帧失败：{e}")))?;
+            .map_err(|e| ZippixError::Encode(format!("GIF frame write failed: {e}")))?;
     }
     Ok(out)
 }
@@ -229,10 +261,10 @@ pub fn compress_animated(input: &[u8], opts: &CompressOptions) -> Result<Compres
         }
 
         let mut encoder = Encoder::new(&mut encoded, out_w as u16, out_h as u16, &[])
-            .map_err(|e| ZippixError::Encode(format!("GIF 编码初始化失败：{e}")))?;
+            .map_err(|e| ZippixError::Encode(format!("GIF encoder init failed: {e}")))?;
         encoder
             .set_repeat(repeat)
-            .map_err(|e| ZippixError::Encode(format!("GIF 设置循环失败：{e}")))?;
+            .map_err(|e| ZippixError::Encode(format!("GIF set repeat failed: {e}")))?;
 
         let frame_count = resized_frames.len();
         for (img, delay) in resized_frames {
@@ -242,7 +274,7 @@ pub fn compress_animated(input: &[u8], opts: &CompressOptions) -> Result<Compres
             }
             encoder
                 .write_frame(&frame)
-                .map_err(|e| ZippixError::Encode(format!("GIF 写帧失败：{e}")))?;
+                .map_err(|e| ZippixError::Encode(format!("GIF frame write failed: {e}")))?;
         }
     }
 

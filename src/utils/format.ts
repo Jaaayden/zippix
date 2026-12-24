@@ -17,6 +17,53 @@ export const SUPPORTED_EXTENSIONS = new Set([
   'heif',
 ]);
 
+export const DEFAULT_COMPRESS_SETTINGS: CompressSettings = {
+  width: '',
+  height: '',
+  keepAspectRatio: true,
+  resizeMode: 'stretch',
+  compressionKind: 'strength',
+  strength: 2,
+  targetSizeValue: 200,
+  targetSizeUnit: 'KB',
+  targetFormat: 'original',
+  saveMode: 'originalDir',
+  customDir: '',
+  webSaveMode: 'download',
+};
+
+export function sanitizeLoadedCompressSettings(
+  saved: Partial<CompressSettings> | undefined,
+  isDesktop: boolean,
+  heicEncode: boolean
+): CompressSettings {
+  if (!saved) return { ...DEFAULT_COMPRESS_SETTINGS };
+  const merged: CompressSettings = {
+    ...DEFAULT_COMPRESS_SETTINGS,
+    ...saved,
+  };
+  // Safety guard: never silently keep overwrite mode armed across app restarts.
+  if (merged.saveMode === 'overwrite') {
+    merged.saveMode = 'originalDir';
+  }
+  // Web directory handles are not serializable across page reloads.
+  if (!isDesktop) {
+    merged.webSaveMode = 'download';
+    merged.customDir = '';
+  }
+  // Clamp strength & target size to sane ranges.
+  merged.strength = Number.isFinite(merged.strength)
+    ? Math.min(10, Math.max(0, Math.round(merged.strength)))
+    : 2;
+  merged.targetSizeValue = Number.isFinite(merged.targetSizeValue)
+    ? Math.max(1, Math.min(100000, merged.targetSizeValue))
+    : 200;
+  if (!heicEncode && merged.targetFormat === 'heic') {
+    merged.targetFormat = 'original';
+  }
+  return merged;
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -27,7 +74,10 @@ export function formatBytes(bytes: number): string {
   return `${(mb / 1024).toFixed(2)} GB`;
 }
 
-export function formatRatio(original: number, compressed: number): {
+export function formatRatio(
+  original: number,
+  compressed: number
+): {
   label: string;
   saved: boolean;
 } {
@@ -43,10 +93,13 @@ export function formatRatio(original: number, compressed: number): {
   return { label: `+${Math.abs(pct).toFixed(1)}%`, saved: false };
 }
 
-export function formatLabel(fmt: ImageFormat | TargetFormat): string {
+export function formatLabel(
+  fmt: ImageFormat | TargetFormat,
+  originalLabel = 'Original'
+): string {
   switch (fmt) {
     case 'original':
-      return '原格式';
+      return originalLabel;
     case 'jpeg':
       return 'JPG';
     case 'png':
@@ -130,7 +183,8 @@ export function buildOutputFileName(
 
 export function toEngineOptions(
   settings: CompressSettings,
-  preserveExif: boolean
+  preserveExif: boolean,
+  preserveIcc: boolean
 ): EngineCompressOptions {
   const w = parseInt(settings.width.trim(), 10);
   const h = parseInt(settings.height.trim(), 10);
@@ -156,5 +210,6 @@ export function toEngineOptions(
         : { kind: 'targetSize', maxBytes },
     targetFormat: settings.targetFormat,
     preserveExif,
+    preserveIcc,
   };
 }

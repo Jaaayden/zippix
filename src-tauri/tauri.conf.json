@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Zippix",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "io.github.jaaayden.zippix",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Zippix — 疾压",
+        "title": "Zippix",
         "width": 880,
         "height": 640,
         "minWidth": 760,
@@ -37,6 +37,64 @@
       "icons/icon.ico"
     ],
     "shortDescription": "Fast, lightweight, open-source batch image compressor & converter",
+    "fileAssociations": [
+      {
+        "ext": ["jpg", "jpeg"],
+        "name": "JPEG Image",
+        "description": "JPEG Image",
+        "mimeType": "image/jpeg",
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["png"],
+        "name": "PNG Image",
+        "description": "PNG Image",
+        "mimeType": "image/png",
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["webp"],
+        "name": "WebP Image",
+        "description": "WebP Image",
+        "mimeType": "image/webp",
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["avif"],
+        "name": "AVIF Image",
+        "description": "AVIF Image",
+        "mimeType": "image/avif",
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["gif"],
+        "name": "GIF Image",
+        "description": "GIF Image",
+        "mimeType": "image/gif",
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["svg"],
+        "name": "SVG Image",
+        "description": "SVG Image",
+        "mimeType": "image/svg+xml",
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["heic", "heif"],
+        "name": "HEIC Image",
+        "description": "HEIC Image",
+        "mimeType": "image/heic",
+        "role": "Editor",
+        "rank": "Alternate"
+      }
+    ],
     "macOS": {
       "minimumSystemVersion": "12.0"
     },

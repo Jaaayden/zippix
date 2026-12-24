@@ -1,81 +1,140 @@
-# Zippix（疾压）
+**English** | [简体中文](./README.zh-CN.md)
 
-开源、高性能、体积小巧、纯本地的批量图片压缩与格式转换工具，支持 **macOS / Windows / Linux 桌面端**、**纯浏览器本地网页端（PWA）** 以及 **命令行 CLI**。
+<p align="center">
+  <img src="./public/icon-512.png" width="96" height="96" alt="Zippix icon" />
+</p>
 
-- 协议：`GPL-3.0-or-later`
-- 隐私：图片处理 100% 纯本地运行，零图片上传、零广告、零埋点（桌面端 WebView CSP 已禁用外网请求 `connect-src 'none'`；可选的 GitHub Releases 版本更新检查仅通过 Rust 更新插件发起，可在设置中关闭）
-- 在线网页版：<https://jaaayden.github.io/zippix/>
+<h1 align="center">Zippix</h1>
 
-## 核心特性
+<p align="center">
+  Fast, lightweight, open-source, <strong>100% local</strong> batch image compressor &amp; converter.<br/>
+  Desktop (macOS / Windows / Linux) · Browser PWA (WASM) · CLI
+</p>
 
-- **极速引擎**：Rust 原生多核并行调度（`rayon`）+ SIMD 缩放（`fast_image_resize`），桌面端零拷贝传路径。
-- **小巧体积**：Tauri v2 复用系统原生 WebView（WKWebView / WebView2 / WebKitGTK），不打包 Chromium。
-- **全格式支持**：`JPG / PNG / GIF / SVG / WebP / AVIF / HEIC`
-  - **JPG**：`zune-jpeg` 解码 + `mozjpeg-rs`（Progressive + Trellis）编码
-  - **PNG**：`imagequant` v4（`pngquant` 纯 Rust 量化）+ `oxipng` 无损压榨
-  - **WebP**：桌面端 `libwebp` 原生编解码（强度 0 真无损）；网页端纯 Rust 无损 + 按需懒加载 `@jsquash/webp`
-  - **AVIF**：纯 Rust `avif-decode`（`rav1d`）+ `ravif`（`rav1e`）
-  - **GIF**：完整保留动图帧与循环次数，支持缩放与调色板量化
-  - **SVG**：纯 Rust 矢量精简压缩，转位图时由 `resvg` 高清栅格化
-  - **HEIC**：macOS 直接调用系统 **ImageIO / CoreGraphics**（零额外体积、硬件加速读写）；Linux/Windows 可启用 `heic-libheif`（方案 A：开箱解码 HEIC）；网页端按需懒加载 `libheif-js` 解码
-- **交互复刻**：
-  - 底部配好参数 → 拖入图片/文件夹即开始压缩
-  - **压缩强度 0–10**：`0` = 只转格式不压缩（尽量无损），默认 `2`
-  - **文件大小模式**：指定 KB/MB 目标，自动二分逼近最高画质
-  - **尺寸调整**：宽度/高度留空自动，支持保持原始宽高比、`拉伸`、`裁剪`
-  - **安全保存**：原文件夹 / 覆盖原文件（原子替换 + 会话内备份防二次叠压）/ 自定义文件夹，默认输出后缀 `-zippix`
-  - **防负优化**：保持原格式且未改尺寸时，体积未变小则自动标记「已是最优」
-  - **应用内更新**：桌面端内置版本显示、手动检查更新、启动自动检查/静默下载开关、更新日志与进度条弹窗及跳过版本，签名安装包通过 GitHub Releases 分发
-  - **前后对比预览**、**深色 / 浅色 / 跟随系统**主题
+<p align="center">
+  <a href="https://github.com/Jaaayden/zippix/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Jaaayden/zippix?style=flat-square" /></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/github/license/Jaaayden/zippix?style=flat-square" /></a>
+  <a href="https://jaaayden.github.io/zippix/"><img alt="Web App" src="https://img.shields.io/badge/Web_App-Live_PWA-4f5ff6?style=flat-square" /></a>
+  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS_%7C_Windows_%7C_Linux_%7C_Web-18181b?style=flat-square" />
+</p>
 
-## 目录结构
+<p align="center">
+  <a href="https://github.com/Jaaayden/zippix/releases/latest"><strong>Download Desktop</strong></a> ·
+  <a href="https://jaaayden.github.io/zippix/"><strong>Launch Web App</strong></a> ·
+  <a href="./docs/agent-setup.md"><strong>AI Agent Setup</strong></a>
+</p>
+
+---
+
+## Why Zippix?
+
+- **100% local & private**: Zero uploads, zero ads, zero telemetry. The desktop WebView runs with `connect-src 'none'`; optional update checks are issued solely by the Rust updater plugin and can be disabled in Settings.
+- **Native Rust speed**: Multi-core `rayon` scheduling and SIMD resizing (`fast_image_resize`), zero-copy path handoff on desktop, and a virtualized list that stays smooth on large nested folders.
+- **Small native installers**: Built on Tauri v2 using the OS WebView — no bundled Chromium.
+- **Smart compression defaults**: Strength `0`–`10` (`0` = convert / lossless, `2` = visually lossless default), target file-size binary search, anti-regression guard (*Optimal* when output is not smaller), and optional EXIF (with Orientation reset to `1`) + ICC color profile preservation.
+- **Built-in signed updates**: Desktop builds show version info, support auto-check / background download toggles, display release notes & progress, and allow skipping versions.
+
+---
+
+## Measured Package Sizes (`v0.1.0`)
+
+| Platform | Artifact | Size |
+| :--- | :--- | ---: |
+| **Windows (x64)** | `Zippix_0.1.0_x64-setup.exe` (NSIS) | **6.9 MB** (`6,902,878 B`) |
+| **macOS (Apple Silicon)** | `Zippix_0.1.0_aarch64.dmg` | **8.3 MB** (`8,341,630 B`) |
+| **Linux (x64)** | `Zippix_0.1.0_amd64.deb` | **9.2 MB** (`9,184,166 B`) |
+| **Linux (x64)** | `Zippix-0.1.0-1.x86_64.rpm` | **9.2 MB** (`9,191,919 B`) |
+| **Windows (x64)** | `Zippix_0.1.0_x64_en-US.msi` | **9.6 MB** (`9,551,872 B`) |
+| **Linux (x64)** | `Zippix_0.1.0_amd64.AppImage` | **87.5 MB** (`87,489,016 B`) |
+| **macOS (arm64) CLI** | `zippix` (local release binary) | **7.5 MB** (`7,822,576 B`) |
+
+---
+
+## Supported Formats & Benchmarks
+
+Measured locally with `zippix` release CLI on **Apple M1 Max (10 cores)** at default strength **`2`** using synthetic 1920×1080 photographic/RGBA assets and a 400-path SVG. Real-world results vary with image entropy.
+
+| Format | Engine | Same-Format Sample (1080p, `s=2`) | Saved | Time |
+| :--- | :--- | :--- | ---: | ---: |
+| **JPG** | `zune-jpeg` + `mozjpeg-rs` | `587.7 KB → 115.3 KB` | **-80.4%** | `258 ms` |
+| **PNG** | `imagequant` v4 + `oxipng` | `3.96 MB → 546.5 KB` (RGBA) | **-86.2%** | `789 ms` |
+| **WebP** | `libwebp` (native) / `@jsquash/webp` (web) | `1.30 MB → 152.7 KB` | **-88.3%** | `195 ms` |
+| **AVIF** | `avif-decode` + `ravif` | PNG → AVIF: `3.96 MB → 32.7 KB` | **-99.2%** | `320 ms` |
+| **HEIC** | macOS ImageIO (R/W) · `libheif` (decode) | `1.14 MB → 613.8 KB` | **-46.0%** | `241 ms` |
+| **GIF** | Frame-preserving quantization & resize | Animated frames & loop retained | — | — |
+| **SVG** | Pure-Rust optimizer + `resvg` rasterizer | `50.2 KB → 44.0 KB` (400 paths) | **-12.2%** | `5 ms` |
+
+Running all 5 same-format files above (`7.04 MB` total) as a single parallel batch finished in **`789 ms`** (`1.47 MB` output, **-79.1%** saved). Converting the `3.96 MB` RGBA PNG to WebP produced `152.9 KB` (**-96.1%**) in **`198 ms`**.
+
+| Capability | macOS (`arm64`) | Windows / Linux (`x64`) | Web PWA |
+| :--- | :---: | :---: | :---: |
+| JPG / PNG / GIF / SVG / WebP / AVIF | Read & Write | Read & Write | Read & Write |
+| HEIC | Read & Write (native) | Read (`heic-libheif`) | Read (`libheif-js`) |
+| EXIF (Orientation reset to `1`) | JPG / PNG / WebP / AVIF / HEIC | JPG / PNG / WebP / AVIF | JPG / PNG / WebP / AVIF |
+| ICC Color Profile | JPG / PNG / WebP / HEIC | JPG / PNG / WebP | JPG / PNG / WebP |
+| Overwrite Originals w/ Session Backup | Yes | Yes | — |
+
+---
+
+## Setup with an AI Agent (Recommended)
+
+Paste this prompt into your AI agent (Antigravity, Codex, Claude Code, Cursor, etc.):
 
 ```text
-zippix/
-├── crates/
-│   ├── core/       # 独立 Rust 核心压缩引擎（Native / WASM 共用）
-│   ├── cli/        # 命令行批量压图工具 `zippix`
-│   └── wasm/       # WebAssembly 封装（无 SharedArrayBuffer 依赖，兼容 GitHub Pages）
-├── src-tauri/      # Tauri v2 桌面端外壳与系统能力桥接
-├── src/            # 桌面端 & 网页端共用 React + Tailwind 前端与 Web Worker 池
-└── .github/workflows/
-    ├── ci.yml      # 自动测试、Clippy、TS 类型检查与 Web 构建验证
-    ├── pages.yml   # 推送 main 自动构建并部署 GitHub Pages
-    └── release.yml # 推送 v* Tag 自动构建 macOS / Windows / Linux 安装包
+Please read https://raw.githubusercontent.com/Jaaayden/zippix/main/docs/agent-setup.md and help me install and verify Zippix.
 ```
 
-## 本地开发
+If you already cloned this repository, point your agent to [`docs/agent-setup.md`](./docs/agent-setup.md).
 
-### 前置依赖
-- Rust（stable）+ `wasm32-unknown-unknown` target + `wasm-pack`
-- Node.js + pnpm
+---
 
-### 常用命令
+## Manual Install & Quick Start
+
+1. Download the installer for your platform from [GitHub Releases](https://github.com/Jaaayden/zippix/releases/latest) (or open the [Web PWA](https://jaaayden.github.io/zippix/) directly with no installation).
+2. Install and launch:
+   - **macOS (`arm64`)**: Drag `Zippix.app` from the DMG into `/Applications/`.
+   - **Windows (`x64`)**: Run the `.exe` (NSIS) or `.msi` installer.
+   - **Linux (`x64`)**: Install with `sudo apt install ./Zippix_*_amd64.deb`, `sudo dnf install ./Zippix-*.rpm`, or `chmod +x Zippix_*.AppImage && ./Zippix_*.AppImage`.
+3. Drop images or nested folders (or onto the macOS Dock icon / via *Open With*). Choose format, strength (`0`–`10`), target size, or dimensions in the bottom bar; settings persist across restarts (with *Overwrite* safely reset to *Same folder*).
+4. Switch language (**English** / **简体中文**), theme, threads, EXIF/ICC toggles, and update preferences in **Settings**.
+
+> [!NOTE]
+> **macOS Gatekeeper:** The macOS build is not notarized with an Apple Developer certificate. If macOS blocks first launch, move `Zippix.app` to `/Applications` and run:
+> ```bash
+> xattr -cr /Applications/Zippix.app
+> ```
+> Intel Mac (`x86_64`) installers are discontinued; use the Web PWA or build from source.
+
+### CLI Usage
 
 ```bash
-# 安装前端依赖
-pnpm install
+# Compress a folder recursively to WebP at strength 2, mirroring subdirectories
+zippix ./photos -o ./out -s 2 -f webp
 
-# 运行核心引擎测试
-cargo test --workspace --exclude zippix-wasm
+# Hit a maximum size of 200 KB while preserving EXIF (orientation normalized)
+zippix ./photos --target-kb 200 --preserve-exif
 
-# 编译并运行 CLI
-cargo run --release -p zippix-cli -- ./photos -s 2 -f webp
-
-# 启动桌面端开发模式
-pnpm tauri dev
-
-# 构建桌面端安装包（需配置 TAURI_SIGNING_PRIVATE_KEY 生成签名更新包）
-pnpm tauri build
-
-# 本地无签名密钥构建桌面端安装包（供贡献者本地调试）
-pnpm tauri:build:unsigned
-
-# 构建网页端 WASM + 静态站点（输出至 dist-web/）
-pnpm build:wasm && pnpm build:web
-pnpm dev:web
+# Emit structured JSON (for scripts & AI agents) or switch output language
+zippix ./photos --json
+zippix ./photos --lang zh
 ```
 
-## 部署网页端（GitHub Pages）
+<details>
+<summary>Build from source (developers)</summary>
 
-推送代码到 GitHub 后，在仓库 `Settings → Pages → Source` 选择 **GitHub Actions**，每次推送 `main` 即会自动编译 `crates/wasm` 并部署纯静态网页端，无需任何 COOP/COEP 响应头配置。
+Requires Rust (stable), Node.js 22+, `pnpm`, and `wasm-pack` (`wasm32-unknown-unknown` target for web builds).
+
+```bash
+pnpm install
+cargo test --workspace --exclude zippix-wasm
+cargo run --release -p zippix-cli -- ./photos -s 2 -f webp
+pnpm tauri dev
+pnpm tauri:build:unsigned   # local desktop build without updater signing key
+pnpm build:wasm && pnpm build:web
+```
+
+</details>
+
+## License
+
+[GPL-3.0-or-later](./LICENSE)

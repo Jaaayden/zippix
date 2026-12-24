@@ -1,4 +1,6 @@
 #[cfg(not(all(target_os = "macos", feature = "native-heic-macos")))]
+use crate::metadata::EncodeMetadata;
+#[cfg(not(all(target_os = "macos", feature = "native-heic-macos")))]
 use crate::{DecodedImage, ZippixError};
 
 pub fn capabilities() -> (bool, bool) {
@@ -8,7 +10,7 @@ pub fn capabilities() -> (bool, bool) {
     }
     #[cfg(all(not(target_os = "macos"), feature = "heic-libheif"))]
     {
-        return macos_unused_libheif_caps();
+        macos_unused_libheif_caps()
     }
     #[cfg(not(any(
         all(target_os = "macos", feature = "native-heic-macos"),
@@ -26,29 +28,34 @@ fn macos_unused_libheif_caps() -> (bool, bool) {
     let has_dec = !lib
         .decoder_descriptors(1, Some(CompressionFormat::Hevc))
         .is_empty();
-    // Non-macOS currently supports HEIC decoding only (Scheme A).
+    // Non-macOS currently supports HEIC decoding only.
     (has_dec, false)
 }
 
 #[cfg(all(target_os = "macos", feature = "native-heic-macos"))]
-pub use macos_imageio::{decode, encode};
+pub use macos_imageio::{decode, decode_with_icc, encode, encode_with_meta};
 
 #[cfg(all(not(target_os = "macos"), feature = "heic-libheif"))]
 pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
+    Ok(decode_with_icc(input)?.0)
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "heic-libheif"))]
+pub fn decode_with_icc(input: &[u8]) -> Result<(DecodedImage, Option<Vec<u8>>), ZippixError> {
     use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
     let lib = LibHeif::new();
     let ctx = HeifContext::read_from_bytes(input)
-        .map_err(|e| ZippixError::Decode(format!("HEIC 解析失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("HEIC parse failed: {e}")))?;
     let handle = ctx
         .primary_image_handle()
-        .map_err(|e| ZippixError::Decode(format!("HEIC 读取主图失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("HEIC failed to read primary image: {e}")))?;
     let image = lib
         .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
-        .map_err(|e| ZippixError::Decode(format!("HEIC 解码失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("HEIC decode failed: {e}")))?;
     let plane = image
         .planes()
         .interleaved
-        .ok_or_else(|| ZippixError::Decode("HEIC 缺少交错 RGBA 平面".into()))?;
+        .ok_or_else(|| ZippixError::Decode("HEIC missing interleaved RGBA plane".into()))?;
     let width = plane.width;
     let height = plane.height;
     let stride = plane.stride;
@@ -58,18 +65,31 @@ pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
         let row_end = row_start + (width as usize) * 4;
         rgba.extend_from_slice(&plane.data[row_start..row_end]);
     }
-    Ok(DecodedImage {
-        width,
-        height,
-        rgba,
-    })
+    let icc = crate::metadata::extract_isobmff_icc(input);
+    Ok((
+        DecodedImage {
+            width,
+            height,
+            rgba,
+        },
+        icc,
+    ))
 }
 
 #[cfg(all(not(target_os = "macos"), feature = "heic-libheif"))]
 pub fn encode(_img: &DecodedImage, _quality: u8) -> Result<Vec<u8>, ZippixError> {
     Err(ZippixError::PlatformUnsupported(
-        "当前平台未内置 HEIC 编码器，请选择 WebP / JPG / PNG / AVIF".into(),
+        "HEIC encoding is not bundled on this platform; choose WebP / JPG / PNG / AVIF".into(),
     ))
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "heic-libheif"))]
+pub fn encode_with_meta(
+    img: &DecodedImage,
+    quality: u8,
+    _meta: &EncodeMetadata,
+) -> Result<Vec<u8>, ZippixError> {
+    encode(img, quality)
 }
 
 #[cfg(not(any(
@@ -77,7 +97,15 @@ pub fn encode(_img: &DecodedImage, _quality: u8) -> Result<Vec<u8>, ZippixError>
     all(not(target_os = "macos"), feature = "heic-libheif")
 )))]
 pub fn decode(_input: &[u8]) -> Result<DecodedImage, ZippixError> {
-    Err(ZippixError::PlatformUnsupported("HEIC 解码".into()))
+    Err(ZippixError::PlatformUnsupported("HEIC decoding".into()))
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", feature = "native-heic-macos"),
+    all(not(target_os = "macos"), feature = "heic-libheif")
+)))]
+pub fn decode_with_icc(_input: &[u8]) -> Result<(DecodedImage, Option<Vec<u8>>), ZippixError> {
+    Err(ZippixError::PlatformUnsupported("HEIC decoding".into()))
 }
 
 #[cfg(not(any(
@@ -85,7 +113,19 @@ pub fn decode(_input: &[u8]) -> Result<DecodedImage, ZippixError> {
     all(not(target_os = "macos"), feature = "heic-libheif")
 )))]
 pub fn encode(_img: &DecodedImage, _quality: u8) -> Result<Vec<u8>, ZippixError> {
-    Err(ZippixError::PlatformUnsupported("HEIC 编码".into()))
+    Err(ZippixError::PlatformUnsupported("HEIC encoding".into()))
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", feature = "native-heic-macos"),
+    all(not(target_os = "macos"), feature = "heic-libheif")
+)))]
+pub fn encode_with_meta(
+    img: &DecodedImage,
+    quality: u8,
+    _meta: &EncodeMetadata,
+) -> Result<Vec<u8>, ZippixError> {
+    encode(img, quality)
 }
 
 #[cfg(all(target_os = "macos", feature = "native-heic-macos"))]
@@ -93,6 +133,7 @@ mod macos_imageio {
     use std::ffi::c_void;
     use std::ptr;
 
+    use crate::metadata::EncodeMetadata;
     use crate::{DecodedImage, ZippixError};
 
     type CFTypeRef = *const c_void;
@@ -100,6 +141,7 @@ mod macos_imageio {
     type CFMutableDataRef = *mut c_void;
     type CFStringRef = *const c_void;
     type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
     type CFNumberRef = *const c_void;
     type CFAllocatorRef = *const c_void;
     type CGImageSourceRef = *const c_void;
@@ -115,6 +157,8 @@ mod macos_imageio {
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
     const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
     const K_CG_RENDERING_INTENT_DEFAULT: i32 = 0;
+    const K_CG_COLOR_SPACE_MODEL_RGB: i32 = 1;
+    const MAX_EXIF_BRIDGE_BYTES: usize = 65_527;
 
     #[repr(C)]
     struct CGPoint {
@@ -154,14 +198,17 @@ mod macos_imageio {
             value_ptr: *const c_void,
         ) -> CFNumberRef;
         fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> bool;
-        fn CFDictionaryCreate(
+        fn CFDictionaryCreateMutable(
             allocator: CFAllocatorRef,
-            keys: *const *const c_void,
-            values: *const *const c_void,
-            num_values: isize,
+            capacity: isize,
             key_callbacks: *const c_void,
             value_callbacks: *const c_void,
-        ) -> CFDictionaryRef;
+        ) -> CFMutableDictionaryRef;
+        fn CFDictionarySetValue(
+            dict: CFMutableDictionaryRef,
+            key: *const c_void,
+            value: *const c_void,
+        );
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
     }
 
@@ -169,7 +216,11 @@ mod macos_imageio {
     extern "C" {
         static kCGImageDestinationLossyCompressionQuality: CFStringRef;
         static kCGImagePropertyOrientation: CFStringRef;
-        fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+        static kCGImagePropertyExifDictionary: CFStringRef;
+        static kCGImagePropertyTIFFDictionary: CFStringRef;
+        static kCGImagePropertyGPSDictionary: CFStringRef;
+        fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef)
+            -> CGImageSourceRef;
         fn CGImageSourceCreateImageAtIndex(
             isrc: CGImageSourceRef,
             index: usize,
@@ -199,9 +250,13 @@ mod macos_imageio {
         static kCGColorSpaceSRGB: CFStringRef;
         fn CGColorSpaceCreateWithName(name: CFStringRef) -> CGColorSpaceRef;
         fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGColorSpaceGetModel(space: CGColorSpaceRef) -> i32;
+        fn CGColorSpaceCopyICCData(space: CGColorSpaceRef) -> CFDataRef;
+        fn CGColorSpaceCreateWithICCData(data: CFDataRef) -> CGColorSpaceRef;
         fn CGColorSpaceRelease(space: CGColorSpaceRef);
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGImageGetColorSpace(image: CGImageRef) -> CGColorSpaceRef;
         fn CGImageRelease(image: CGImageRef);
         fn CGDataProviderCreateWithData(
             info: *mut c_void,
@@ -246,29 +301,37 @@ mod macos_imageio {
     }
 
     pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
+        Ok(decode_with_icc(input)?.0)
+    }
+
+    pub fn decode_with_icc(input: &[u8]) -> Result<(DecodedImage, Option<Vec<u8>>), ZippixError> {
         unsafe {
             let cf_data = CFDataCreate(ptr::null(), input.as_ptr(), input.len() as isize);
             if cf_data.is_null() {
-                return Err(ZippixError::Decode("创建 CFData 失败".into()));
+                return Err(ZippixError::Decode("Failed to create CFData".into()));
             }
             let _data_guard = ScopedCf(cf_data);
 
             let src = CGImageSourceCreateWithData(cf_data, ptr::null());
             if src.is_null() {
-                return Err(ZippixError::Decode("ImageIO 无法识别 HEIC 数据".into()));
+                return Err(ZippixError::Decode(
+                    "ImageIO failed to recognize HEIC data".into(),
+                ));
             }
             let _src_guard = ScopedCf(src);
 
             let cg_img = CGImageSourceCreateImageAtIndex(src, 0, ptr::null());
             if cg_img.is_null() {
-                return Err(ZippixError::Decode("ImageIO 解码 HEIC 图像失败".into()));
+                return Err(ZippixError::Decode(
+                    "ImageIO failed to decode HEIC image".into(),
+                ));
             }
 
             let w = CGImageGetWidth(cg_img);
             let h = CGImageGetHeight(cg_img);
             if w == 0 || h == 0 {
                 CGImageRelease(cg_img);
-                return Err(ZippixError::Decode("HEIC 图像尺寸为空".into()));
+                return Err(ZippixError::Decode("HEIC image has zero dimensions".into()));
             }
 
             let mut orient: i32 = 1;
@@ -288,24 +351,61 @@ mod macos_imageio {
                 CFRelease(props);
             }
 
-            let mut space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if space.is_null() {
-                space = CGColorSpaceCreateDeviceRGB();
-            }
             let mut rgba = vec![0u8; w * h * 4];
-            let ctx = CGBitmapContextCreate(
-                rgba.as_mut_ptr() as *mut c_void,
-                w,
-                h,
-                8,
-                w * 4,
-                space,
-                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
-            );
-            CGColorSpaceRelease(space);
+            let mut ctx: CGContextRef = ptr::null_mut();
+            let mut icc_profile: Option<Vec<u8>> = None;
+
+            // Keep original RGB color space (e.g., Display P3) when supported by CGBitmapContext
+            // so returned ICC profile matches decoded pixel values.
+            let src_space = CGImageGetColorSpace(cg_img); // Get Rule: do not release
+            if !src_space.is_null() && CGColorSpaceGetModel(src_space) == K_CG_COLOR_SPACE_MODEL_RGB
+            {
+                let icc_cf = CGColorSpaceCopyICCData(src_space); // Copy Rule
+                if !icc_cf.is_null() {
+                    let _icc_guard = ScopedCf(icc_cf);
+                    let candidate_ctx = CGBitmapContextCreate(
+                        rgba.as_mut_ptr() as *mut c_void,
+                        w,
+                        h,
+                        8,
+                        w * 4,
+                        src_space,
+                        K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
+                    );
+                    if !candidate_ctx.is_null() {
+                        let len = CFDataGetLength(icc_cf) as usize;
+                        let ptr = CFDataGetBytePtr(icc_cf);
+                        if len > 0 && !ptr.is_null() {
+                            icc_profile = Some(std::slice::from_raw_parts(ptr, len).to_vec());
+                        }
+                        ctx = candidate_ctx;
+                    }
+                }
+            }
+
+            if ctx.is_null() {
+                let mut space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if space.is_null() {
+                    space = CGColorSpaceCreateDeviceRGB();
+                }
+                ctx = CGBitmapContextCreate(
+                    rgba.as_mut_ptr() as *mut c_void,
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    space,
+                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
+                );
+                CGColorSpaceRelease(space);
+                icc_profile = None;
+            }
+
             if ctx.is_null() {
                 CGImageRelease(cg_img);
-                return Err(ZippixError::Decode("创建 CoreGraphics 上下文失败".into()));
+                return Err(ZippixError::Decode(
+                    "Failed to create CoreGraphics bitmap context".into(),
+                ));
             }
 
             let rect = CGRect {
@@ -335,11 +435,22 @@ mod macos_imageio {
                 height: h as u32,
                 rgba,
             };
-            Ok(crate::exif::apply_orientation(decoded, orient as u16))
+            Ok((
+                crate::exif::apply_orientation(decoded, orient as u16),
+                icc_profile,
+            ))
         }
     }
 
     pub fn encode(img: &DecodedImage, quality: u8) -> Result<Vec<u8>, ZippixError> {
+        encode_with_meta(img, quality, &EncodeMetadata::default())
+    }
+
+    pub fn encode_with_meta(
+        img: &DecodedImage,
+        quality: u8,
+        meta: &EncodeMetadata,
+    ) -> Result<Vec<u8>, ZippixError> {
         unsafe {
             // Premultiply alpha for CoreGraphics RGBA bitmap
             let mut premul = img.rgba.clone();
@@ -359,10 +470,25 @@ mod macos_imageio {
                 None,
             );
             if provider.is_null() {
-                return Err(ZippixError::Encode("创建 CGDataProvider 失败".into()));
+                return Err(ZippixError::Encode(
+                    "Failed to create CGDataProvider".into(),
+                ));
             }
 
-            let mut space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            let mut space: CGColorSpaceRef = ptr::null();
+            if let Some(icc) = meta.icc_profile.as_deref().filter(|b| !b.is_empty()) {
+                let cf_icc = CFDataCreate(ptr::null(), icc.as_ptr(), icc.len() as isize);
+                if !cf_icc.is_null() {
+                    let custom = CGColorSpaceCreateWithICCData(cf_icc);
+                    CFRelease(cf_icc);
+                    if !custom.is_null() {
+                        space = custom;
+                    }
+                }
+            }
+            if space.is_null() {
+                space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            }
             if space.is_null() {
                 space = CGColorSpaceCreateDeviceRGB();
             }
@@ -384,30 +510,43 @@ mod macos_imageio {
             CGDataProviderRelease(provider);
 
             if cg_img.is_null() {
-                return Err(ZippixError::Encode("创建 CGImage 失败".into()));
+                return Err(ZippixError::Encode("Failed to create CGImage".into()));
             }
 
             let out_data = CFDataCreateMutable(ptr::null(), 0);
             if out_data.is_null() {
                 CGImageRelease(cg_img);
-                return Err(ZippixError::Encode("创建输出缓冲区失败".into()));
+                return Err(ZippixError::Encode(
+                    "Failed to create output buffer".into(),
+                ));
             }
             let _out_guard = ScopedCf(out_data);
 
             let uti_c = c"public.heic";
-            let uti = CFStringCreateWithCString(ptr::null(), uti_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+            let uti =
+                CFStringCreateWithCString(ptr::null(), uti_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
             if uti.is_null() {
                 CGImageRelease(cg_img);
-                return Err(ZippixError::Encode("创建 HEIC UTI 失败".into()));
+                return Err(ZippixError::Encode("Failed to create HEIC UTI".into()));
             }
             let _uti_guard = ScopedCf(uti);
 
             let dest = CGImageDestinationCreateWithData(out_data, uti, 1, ptr::null());
             if dest.is_null() {
                 CGImageRelease(cg_img);
-                return Err(ZippixError::Encode("系统无法创建 HEIC 编码目标".into()));
+                return Err(ZippixError::Encode(
+                    "System cannot create HEIC encoding destination".into(),
+                ));
             }
             let _dest_guard = ScopedCf(dest);
+
+            let props = CFDictionaryCreateMutable(
+                ptr::null(),
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let _props_guard = ScopedCf(props);
 
             let q_f64: f64 = (quality.clamp(5, 100) as f64) / 100.0;
             let q_num = CFNumberCreate(
@@ -416,25 +555,72 @@ mod macos_imageio {
                 &q_f64 as *const f64 as *const c_void,
             );
             let _q_guard = ScopedCf(q_num);
+            CFDictionarySetValue(props, kCGImageDestinationLossyCompressionQuality, q_num);
 
-            let keys = [kCGImageDestinationLossyCompressionQuality];
-            let values = [q_num];
-            let props = CFDictionaryCreate(
+            // Re-inject EXIF / TIFF / GPS dictionaries via an in-memory 1x1 JPEG parsed by ImageIO.
+            if let Some(exif) = meta
+                .exif
+                .as_ref()
+                .filter(|b| !b.is_empty() && b.len() <= MAX_EXIF_BRIDGE_BYTES)
+            {
+                let dummy = DecodedImage {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0, 0, 0, 255],
+                };
+                let bridge_meta = EncodeMetadata {
+                    exif: Some(exif.clone()),
+                    icc_profile: None,
+                };
+                if let Ok(bridge_jpg) = crate::codecs::jpeg::encode_with_meta(&dummy, 75, &bridge_meta)
+                {
+                    let cf_jpg = CFDataCreate(
+                        ptr::null(),
+                        bridge_jpg.as_ptr(),
+                        bridge_jpg.len() as isize,
+                    );
+                    if !cf_jpg.is_null() {
+                        let _cf_jpg_guard = ScopedCf(cf_jpg);
+                        let src = CGImageSourceCreateWithData(cf_jpg, ptr::null());
+                        if !src.is_null() {
+                            let _src_guard = ScopedCf(src);
+                            let src_props = CGImageSourceCopyPropertiesAtIndex(src, 0, ptr::null());
+                            if !src_props.is_null() {
+                                let _src_props_guard = ScopedCf(src_props);
+                                for key in [
+                                    kCGImagePropertyExifDictionary,
+                                    kCGImagePropertyTIFFDictionary,
+                                    kCGImagePropertyGPSDictionary,
+                                ] {
+                                    let val = CFDictionaryGetValue(src_props, key);
+                                    if !val.is_null() {
+                                        CFDictionarySetValue(props, key, val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Force top-level orientation to normal (1) since pixels are already upright.
+            let normal_orient: i32 = 1;
+            let orient_num = CFNumberCreate(
                 ptr::null(),
-                keys.as_ptr(),
-                values.as_ptr(),
-                1,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
+                K_CF_NUMBER_SINT32_TYPE,
+                &normal_orient as *const i32 as *const c_void,
             );
-            let _props_guard = ScopedCf(props);
+            let _orient_guard = ScopedCf(orient_num);
+            CFDictionarySetValue(props, kCGImagePropertyOrientation, orient_num);
 
             CGImageDestinationAddImage(dest, cg_img, props);
             let ok = CGImageDestinationFinalize(dest);
             CGImageRelease(cg_img);
 
             if !ok {
-                return Err(ZippixError::Encode("ImageIO HEIC 编码完成失败".into()));
+                return Err(ZippixError::Encode(
+                    "ImageIO HEIC encode finalization failed".into(),
+                ));
             }
 
             let len = CFDataGetLength(out_data) as usize;

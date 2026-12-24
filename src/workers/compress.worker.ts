@@ -68,12 +68,28 @@ interface WasmModule {
     inputFormat: string,
     optionsJson: string
   ) => WasmCompressResult;
+  compress_rgba_with_source_wasm: (
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+    inputFormat: string,
+    originalInput: Uint8Array,
+    preserveSourceIcc: boolean,
+    optionsJson: string
+  ) => WasmCompressResult;
   resize_rgba_wasm: (
     rgba: Uint8Array,
     width: number,
     height: number,
     resizeJson: string
   ) => { rgba: Uint8Array; width: number; height: number };
+  inject_webp_metadata_wasm: (
+    webpBytes: Uint8Array,
+    originalInput: Uint8Array,
+    width: number,
+    height: number,
+    optionsJson: string
+  ) => Uint8Array;
 }
 
 let wasmPromise: Promise<WasmModule> | null = null;
@@ -127,7 +143,7 @@ async function decodeHeicWithLibheif(
   const decoder = new libheif.HeifDecoder();
   const images = decoder.decode(new Uint8Array(buffer));
   if (!images || images.length === 0) {
-    throw new Error('HEIC 图片解码失败：未找到有效图像帧');
+    throw new Error('HEIC decode failed: no valid image frame found');
   }
   const image = images[0];
   const width = image.get_width();
@@ -136,7 +152,7 @@ async function decodeHeicWithLibheif(
   await new Promise<void>((resolve, reject) => {
     image.display({ data, width, height }, (result) => {
       if (!result) {
-        reject(new Error('HEIC 渲染像素失败'));
+        reject(new Error('HEIC pixel render failed'));
       } else {
         resolve();
       }
@@ -178,7 +194,7 @@ async function decodeWithBrowser(
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      throw new Error('无法创建离屏画布上下文');
+      throw new Error('Failed to create offscreen canvas context');
     }
     ctx.drawImage(bitmap, 0, 0);
     const imageData = ctx.getImageData(0, 0, width, height);
@@ -248,8 +264,30 @@ async function encodeLossyWebp(
   }
   if (best) return best;
   throw new Error(
-    `无法压缩到指定大小（最小约 ${Math.round((smallest?.byteLength ?? 0) / 1024)} KB）`
+    `Cannot compress to target size (smallest ~${Math.round((smallest?.byteLength ?? 0) / 1024)} KB)`
   );
+}
+
+function maybeInjectWebpMeta(
+  wasm: WasmModule,
+  webpBytes: Uint8Array,
+  originalInput: Uint8Array,
+  width: number,
+  height: number,
+  options: EngineCompressOptions
+): Uint8Array {
+  if (!options.preserveExif && !options.preserveIcc) return webpBytes;
+  try {
+    return wasm.inject_webp_metadata_wasm(
+      webpBytes,
+      originalInput,
+      width,
+      height,
+      JSON.stringify(options)
+    );
+  } catch {
+    return webpBytes;
+  }
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -265,7 +303,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (heic) {
       if (options.targetFormat === 'heic' || options.targetFormat === 'original') {
-        throw new Error('网页版暂不支持输出 HEIC，请选择 WebP / JPG / PNG / AVIF');
+        throw new Error(
+          'Web build does not support HEIC output; choose WebP / JPG / PNG / AVIF'
+        );
       }
       const decoded = await decodeHeicWithLibheif(buffer);
       if (options.targetFormat === 'webp') {
@@ -275,8 +315,16 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           decoded.height,
           JSON.stringify(options.resize)
         );
-        const outBytes = await encodeLossyWebp(
+        const rawWebp = await encodeLossyWebp(
           resized.rgba,
+          resized.width,
+          resized.height,
+          options
+        );
+        const outBytes = maybeInjectWebpMeta(
+          wasm,
+          rawWebp,
+          input,
           resized.width,
           resized.height,
           options
@@ -293,28 +341,41 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           note: null,
         };
       } else {
-        result = wasm.compress_rgba_wasm(
+        result = wasm.compress_rgba_with_source_wasm(
           decoded.rgba,
           decoded.width,
           decoded.height,
           'heic',
+          input,
+          true,
           JSON.stringify(options)
         );
       }
     } else if (avif) {
       const decoded = await decodeWithBrowser(buffer, 'image/avif');
-      if (options.targetFormat === 'webp' && !(options.mode.kind === 'strength' && options.mode.value === 0)) {
+      if (
+        options.targetFormat === 'webp' &&
+        !(options.mode.kind === 'strength' && options.mode.value === 0)
+      ) {
         const resized = wasm.resize_rgba_wasm(
           decoded.rgba,
           decoded.width,
           decoded.height,
           JSON.stringify(options.resize)
         );
-        const outBytes = await encodeLossyWebp(
+        const rawWebp = await encodeLossyWebp(
           resized.rgba,
           resized.width,
           resized.height,
           options
+        );
+        const outBytes = maybeInjectWebpMeta(
+          wasm,
+          rawWebp,
+          input,
+          resized.width,
+          resized.height,
+          { ...options, preserveIcc: false }
         );
         result = {
           bytes: outBytes,
@@ -328,11 +389,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           note: null,
         };
       } else {
-        const out = wasm.compress_rgba_wasm(
+        const out = wasm.compress_rgba_with_source_wasm(
           decoded.rgba,
           decoded.width,
           decoded.height,
           'avif',
+          input,
+          false,
           JSON.stringify(options)
         );
         const noResize =
@@ -353,7 +416,6 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           (input.length >= 12 &&
             String.fromCharCode(input[8], input[9], input[10], input[11]) === 'WEBP')))
     ) {
-      // Use lossy libwebp WASM for strength > 0 or targetSize; pure Rust lossless for strength === 0
       if (options.mode.kind === 'strength' && options.mode.value === 0) {
         result = wasm.compress_bytes_wasm(input, fileName, JSON.stringify(options));
       } else {
@@ -362,8 +424,16 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           fileName,
           JSON.stringify(options.resize)
         );
-        const outBytes = await encodeLossyWebp(
+        const rawWebp = await encodeLossyWebp(
           decoded.rgba,
+          decoded.outputWidth,
+          decoded.outputHeight,
+          options
+        );
+        const outBytes = maybeInjectWebpMeta(
+          wasm,
+          rawWebp,
+          input,
           decoded.outputWidth,
           decoded.outputHeight,
           options
@@ -384,7 +454,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           outputWidth: decoded.outputWidth,
           outputHeight: decoded.outputHeight,
           skippedNoSavings: skipped,
-          note: decoded.inputFormat === 'gif' ? 'GIF 动图已取首帧转为 WebP' : null,
+          note:
+            decoded.inputFormat === 'gif' ? 'GIF first frame converted to WebP' : null,
         };
       }
     } else {

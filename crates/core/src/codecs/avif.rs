@@ -1,14 +1,16 @@
-use ravif::{Encoder, Img, RGBA8};
+use ravif::{Encoder, Img};
+use rgb::FromSlice;
 
+use crate::metadata::EncodeMetadata;
 use crate::{DecodedImage, ZippixError};
 
 #[cfg(feature = "native-avif-decode")]
 pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
     let decoder = avif_decode::Decoder::from_avif(input)
-        .map_err(|e| ZippixError::Decode(format!("AVIF 解析失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("AVIF parse failed: {e}")))?;
     let image = decoder
         .to_image()
-        .map_err(|e| ZippixError::Decode(format!("AVIF 解码失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("AVIF decode failed: {e}")))?;
 
     let (width, height, rgba) = match image {
         avif_decode::Image::Rgb8(img) => {
@@ -77,24 +79,31 @@ pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
 
 #[cfg(not(feature = "native-avif-decode"))]
 pub fn decode(_input: &[u8]) -> Result<DecodedImage, ZippixError> {
-    Err(ZippixError::PlatformUnsupported("AVIF 原生解码".into()))
+    Err(ZippixError::PlatformUnsupported(
+        "native AVIF decoding".into(),
+    ))
 }
 
 pub fn encode(img: &DecodedImage, quality: f32, speed: u8) -> Result<Vec<u8>, ZippixError> {
-    let pixels: Vec<RGBA8> = img
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| RGBA8::new(p[0], p[1], p[2], p[3]))
-        .collect();
-    let buf = Img::new(pixels.as_slice(), img.width as usize, img.height as usize);
-    let enc = Encoder::new()
+    encode_with_meta(img, quality, speed, &EncodeMetadata::default())
+}
+
+pub fn encode_with_meta(
+    img: &DecodedImage,
+    quality: f32,
+    speed: u8,
+    meta: &EncodeMetadata,
+) -> Result<Vec<u8>, ZippixError> {
+    let buf = Img::new(img.rgba.as_rgba(), img.width as usize, img.height as usize);
+    let mut enc = Encoder::new()
         .with_quality(quality.clamp(1.0, 100.0))
         .with_alpha_quality(quality.clamp(1.0, 100.0))
         .with_speed(speed.clamp(1, 10));
+    if let Some(exif) = meta.exif.as_deref().filter(|b| !b.is_empty()) {
+        enc = enc.with_exif(exif);
+    }
     let res = enc
         .encode_rgba(buf)
-        .map_err(|e| ZippixError::Encode(format!("AVIF 编码失败：{e}")))?;
+        .map_err(|e| ZippixError::Encode(format!("AVIF encode failed: {e}")))?;
     Ok(res.avif_file)
 }

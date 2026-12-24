@@ -4,34 +4,36 @@ use thiserror::Error;
 pub mod codecs;
 pub mod detect;
 pub mod exif;
+pub mod metadata;
 pub mod resize;
 
 pub use detect::detect_format;
+pub use metadata::EncodeMetadata;
 
 #[derive(Debug, Error)]
 pub enum ZippixError {
-    #[error("不支持或无法识别的图片格式")]
+    #[error("Unsupported or unrecognized image format")]
     UnsupportedFormat,
 
-    #[error("当前平台暂不支持 {0} 格式")]
+    #[error("Format not supported on this platform: {0}")]
     PlatformUnsupported(String),
 
-    #[error("图片解码失败：{0}")]
+    #[error("Failed to decode image: {0}")]
     Decode(String),
 
-    #[error("图片编码失败：{0}")]
+    #[error("Failed to encode image: {0}")]
     Encode(String),
 
-    #[error("图片缩放失败：{0}")]
+    #[error("Failed to resize image: {0}")]
     Resize(String),
 
-    #[error("无法压缩到指定大小（目标 {target_bytes} B，当前最小约 {smallest_bytes} B）")]
+    #[error("Cannot compress to target size (target {target_bytes} B, smallest ~{smallest_bytes} B)")]
     CannotReachTargetSize {
         smallest_bytes: u64,
         target_bytes: u64,
     },
 
-    #[error("无效参数：{0}")]
+    #[error("Invalid options: {0}")]
     InvalidOptions(String),
 }
 
@@ -167,7 +169,7 @@ impl Default for CompressionMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompressOptions {
     #[serde(default)]
@@ -178,6 +180,20 @@ pub struct CompressOptions {
     pub target_format: TargetFormat,
     #[serde(default)]
     pub preserve_exif: bool,
+    #[serde(default = "default_true")]
+    pub preserve_icc: bool,
+}
+
+impl Default for CompressOptions {
+    fn default() -> Self {
+        Self {
+            resize: ResizeOptions::default(),
+            mode: CompressionMode::default(),
+            target_format: TargetFormat::default(),
+            preserve_exif: false,
+            preserve_icc: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -258,29 +274,47 @@ pub fn decode_to_rgba(
     input: &[u8],
     file_name_hint: Option<&str>,
 ) -> Result<(DecodedImage, ImageFormat), ZippixError> {
+    let (img, format, _) = decode_with_icc(input, file_name_hint)?;
+    Ok((img, format))
+}
+
+/// Decode any supported format to RGBA8 (orientation applied) along with its matching ICC profile.
+pub fn decode_with_icc(
+    input: &[u8],
+    file_name_hint: Option<&str>,
+) -> Result<(DecodedImage, ImageFormat, Option<Vec<u8>>), ZippixError> {
     let format = detect_format(input, file_name_hint).ok_or(ZippixError::UnsupportedFormat)?;
-    let img = match format {
+    let (img, icc) = decode_with_icc_for_format(input, format, None)?;
+    Ok((img, format, icc))
+}
+
+fn decode_with_icc_for_format(
+    input: &[u8],
+    format: ImageFormat,
+    known_orientation: Option<u16>,
+) -> Result<(DecodedImage, Option<Vec<u8>>), ZippixError> {
+    let pair = match format {
         ImageFormat::Jpeg => {
-            let decoded = codecs::jpeg::decode(input)?;
-            let orient = exif::read_orientation(input);
-            exif::apply_orientation(decoded, orient)
+            let (decoded, icc) = codecs::jpeg::decode_with_icc(input)?;
+            let orient = known_orientation.unwrap_or_else(|| exif::read_orientation(input));
+            (exif::apply_orientation(decoded, orient), icc)
         }
         ImageFormat::Png => {
-            let decoded = codecs::png::decode(input)?;
-            let orient = exif::read_orientation(input);
-            exif::apply_orientation(decoded, orient)
+            let (decoded, icc) = codecs::png::decode_with_icc(input)?;
+            let orient = known_orientation.unwrap_or_else(|| exif::read_orientation(input));
+            (exif::apply_orientation(decoded, orient), icc)
         }
         ImageFormat::Webp => {
-            let decoded = codecs::webp::decode(input)?;
-            let orient = exif::read_orientation(input);
-            exif::apply_orientation(decoded, orient)
+            let (decoded, icc) = codecs::webp::decode_with_icc(input)?;
+            let orient = known_orientation.unwrap_or_else(|| exif::read_orientation(input));
+            (exif::apply_orientation(decoded, orient), icc)
         }
-        ImageFormat::Avif => codecs::avif::decode(input)?,
-        ImageFormat::Gif => codecs::gif::decode_first_frame(input)?,
-        ImageFormat::Svg => codecs::svg::render_to_rgba(input, None, None)?,
-        ImageFormat::Heic => codecs::heic::decode(input)?,
+        ImageFormat::Avif => (codecs::avif::decode(input)?, None),
+        ImageFormat::Gif => (codecs::gif::decode_first_frame(input)?, None),
+        ImageFormat::Svg => (codecs::svg::render_to_rgba(input, None, None)?, None),
+        ImageFormat::Heic => codecs::heic::decode_with_icc(input)?,
     };
-    Ok((img, format))
+    Ok(pair)
 }
 
 /// Decode + resize any supported image to RGBA8 (used by WASM lossy WebP bridge & thumbnails).
@@ -335,12 +369,22 @@ pub fn compress_rgba(
     input_format: ImageFormat,
     opts: &CompressOptions,
 ) -> Result<CompressOutcome, ZippixError> {
+    compress_rgba_with_meta(img, input_format, opts, &EncodeMetadata::default())
+}
+
+/// Encode already-decoded RGBA8 image with optional EXIF / ICC metadata.
+pub fn compress_rgba_with_meta(
+    img: &DecodedImage,
+    input_format: ImageFormat,
+    opts: &CompressOptions,
+    meta: &EncodeMetadata,
+) -> Result<CompressOutcome, ZippixError> {
     let orig_w = img.width;
     let orig_h = img.height;
-    let resized = resize::resize_image(img, &opts.resize)?;
+    let resized = resize::resize_image_cow(img, &opts.resize)?;
     let output_format = opts.target_format.resolve(input_format);
 
-    let bytes = encode_for_mode(&resized, output_format, opts.mode)?;
+    let bytes = encode_for_mode(&resized, output_format, opts.mode, meta)?;
     Ok(CompressOutcome {
         bytes,
         input_format,
@@ -409,7 +453,7 @@ pub fn compress_bytes(
         let base = codecs::svg::render_to_rgba(input, opts.resize.width, opts.resize.height)?;
         let orig_dims = codecs::svg::svg_dimensions(input).unwrap_or((base.width, base.height));
         let resized = resize::resize_image(&base, &opts.resize)?;
-        let bytes = encode_for_mode(&resized, output_format, opts.mode)?;
+        let bytes = encode_for_mode(&resized, output_format, opts.mode, &EncodeMetadata::default())?;
         return Ok(CompressOutcome {
             bytes,
             input_format,
@@ -419,18 +463,32 @@ pub fn compress_bytes(
             output_width: resized.width,
             output_height: resized.height,
             skipped_no_savings: false,
-            note: Some(format!("SVG 已栅格化为 {}", output_format.display_name())),
+            note: Some(format!("SVG rasterized to {}", output_format.display_name())),
         });
     }
 
-    // Special path: PNG strength 0 without resize -> lossless oxipng directly on original bytes
-    if input_format == ImageFormat::Png
+    // Single-pass EXIF inspection for raster formats (skip GIF)
+    let (input_orientation, normalized_exif) = if input_format == ImageFormat::Gif {
+        (1, None)
+    } else {
+        exif::inspect_exif(input, opts.preserve_exif)
+    };
+
+    // Fast path: PNG strength 0 without resize -> lossless oxipng directly on original bytes
+    // Skip fast path when Orientation != 1 (must rotate pixels & normalize) or (preserve_exif && !preserve_icc)
+    let can_use_png_fast_path = input_format == ImageFormat::Png
         && output_format == ImageFormat::Png
         && !opts.resize.is_active()
         && matches!(opts.mode, CompressionMode::Strength { value: 0 })
-    {
+        && input_orientation == 1
+        && !(opts.preserve_exif && !opts.preserve_icc);
+    if can_use_png_fast_path {
         let (orig_w, orig_h) = codecs::png::dimensions(input)?;
-        let optimized = codecs::png::optimize_lossless(input)?;
+        let optimized = codecs::png::optimize_lossless_with_meta(
+            input,
+            opts.preserve_exif,
+            opts.preserve_icc,
+        )?;
         let skipped = optimized.len() >= input.len();
         return Ok(CompressOutcome {
             bytes: if skipped { input.to_vec() } else { optimized },
@@ -445,26 +503,63 @@ pub fn compress_bytes(
         });
     }
 
-    // Standard raster pipeline
-    let (decoded, _) = decode_to_rgba(input, file_name_hint)?;
+    // Standard raster pipeline (reuses parsed EXIF orientation & zero-copy resize)
+    let (decoded, decoded_icc) =
+        decode_with_icc_for_format(input, input_format, Some(input_orientation))?;
     let orig_w = decoded.width;
     let orig_h = decoded.height;
-    let resized = resize::resize_image(&decoded, &opts.resize)?;
+    let resized = resize::resize_image_cow(&decoded, &opts.resize)?;
     let no_resize = orig_w == resized.width && orig_h == resized.height;
+
+    // Fast-skip target-size compression when original already satisfies max_bytes untouched
+    if let CompressionMode::TargetSize { max_bytes } = opts.mode {
+        if output_format == input_format
+            && no_resize
+            && input_orientation == 1
+            && (input.len() as u64) <= max_bytes
+        {
+            return Ok(CompressOutcome {
+                bytes: input.to_vec(),
+                input_format,
+                output_format,
+                original_width: orig_w,
+                original_height: orig_h,
+                output_width: orig_w,
+                output_height: orig_h,
+                skipped_no_savings: true,
+                note: None,
+            });
+        }
+    }
+
+    let meta = EncodeMetadata {
+        exif: if opts.preserve_exif {
+            normalized_exif
+        } else {
+            None
+        },
+        icc_profile: if opts.preserve_icc {
+            decoded_icc
+        } else {
+            None
+        },
+    };
 
     let mut note = None;
     if input_format == ImageFormat::Gif && output_format != ImageFormat::Gif {
         note = Some(format!(
-            "GIF 动图已取首帧转为 {}",
+            "GIF first frame converted to {}",
             output_format.display_name()
         ));
     }
 
-    let encoded = encode_for_mode(&resized, output_format, opts.mode)?;
+    let encoded = encode_for_mode(&resized, output_format, opts.mode, &meta)?;
 
-    // Anti-regression guard: never enlarge file when keeping original format & dimensions
-    let skipped_no_savings =
-        output_format == input_format && no_resize && encoded.len() >= input.len();
+    // Anti-regression guard: never enlarge file when keeping original format, dimensions & orientation
+    let skipped_no_savings = output_format == input_format
+        && no_resize
+        && input_orientation == 1
+        && encoded.len() >= input.len();
     let final_bytes = if skipped_no_savings {
         input.to_vec()
     } else {
@@ -488,11 +583,14 @@ fn encode_for_mode(
     img: &DecodedImage,
     target: ImageFormat,
     mode: CompressionMode,
+    meta: &EncodeMetadata,
 ) -> Result<Vec<u8>, ZippixError> {
     match mode {
-        CompressionMode::Strength { value } => encode_with_strength(img, target, value.min(10)),
+        CompressionMode::Strength { value } => {
+            encode_with_strength(img, target, value.min(10), meta)
+        }
         CompressionMode::TargetSize { max_bytes } => {
-            encode_target_size(img, target, max_bytes)
+            encode_target_size(img, target, max_bytes, meta)
         }
     }
 }
@@ -501,15 +599,18 @@ fn encode_with_strength(
     img: &DecodedImage,
     target: ImageFormat,
     strength: u8,
+    meta: &EncodeMetadata,
 ) -> Result<Vec<u8>, ZippixError> {
     match target {
-        ImageFormat::Jpeg => codecs::jpeg::encode(img, strength_to_quality(strength)),
-        ImageFormat::Png => codecs::png::encode_with_strength(img, strength),
+        ImageFormat::Jpeg => {
+            codecs::jpeg::encode_with_meta(img, strength_to_quality(strength), meta)
+        }
+        ImageFormat::Png => codecs::png::encode_with_strength_and_meta(img, strength, meta),
         ImageFormat::Webp => {
             if strength == 0 {
-                codecs::webp::encode_lossless(img)
+                codecs::webp::encode_lossless_with_meta(img, meta)
             } else {
-                codecs::webp::encode_lossy(img, strength_to_quality(strength))
+                codecs::webp::encode_lossy_with_meta(img, strength_to_quality(strength), meta)
             }
         }
         ImageFormat::Avif => {
@@ -527,11 +628,15 @@ fn encode_with_strength(
                 _ => 25.0,
             };
             let speed = if strength <= 2 { 6 } else { 7 };
-            codecs::avif::encode(img, quality, speed)
+            codecs::avif::encode_with_meta(img, quality, speed, meta)
         }
-        ImageFormat::Heic => codecs::heic::encode(img, strength_to_quality(strength)),
+        ImageFormat::Heic => {
+            codecs::heic::encode_with_meta(img, strength_to_quality(strength), meta)
+        }
         ImageFormat::Gif => codecs::gif::encode_single_frame(img, strength),
-        ImageFormat::Svg => Err(ZippixError::Encode("位图无法转换为矢量 SVG".into())),
+        ImageFormat::Svg => Err(ZippixError::Encode(
+            "Cannot convert raster image to vector SVG".into(),
+        )),
     }
 }
 
@@ -539,22 +644,25 @@ fn encode_at_quality(
     img: &DecodedImage,
     target: ImageFormat,
     quality: u8,
+    meta: &EncodeMetadata,
 ) -> Result<Vec<u8>, ZippixError> {
     let q = quality.clamp(5, 98);
     match target {
-        ImageFormat::Jpeg => codecs::jpeg::encode(img, q),
-        ImageFormat::Webp => codecs::webp::encode_lossy(img, q),
-        ImageFormat::Avif => codecs::avif::encode(img, q as f32, 7),
-        ImageFormat::Heic => codecs::heic::encode(img, q),
+        ImageFormat::Jpeg => codecs::jpeg::encode_with_meta(img, q, meta),
+        ImageFormat::Webp => codecs::webp::encode_lossy_with_meta(img, q, meta),
+        ImageFormat::Avif => codecs::avif::encode_with_meta(img, q as f32, 7, meta),
+        ImageFormat::Heic => codecs::heic::encode_with_meta(img, q, meta),
         ImageFormat::Png => {
             let min_q = q.saturating_sub(25);
-            codecs::png::encode_quantized(img, min_q, q)
+            codecs::png::encode_quantized_probe_with_meta(img, min_q, q, meta)
         }
         ImageFormat::Gif => {
             let strength = ((100u8.saturating_sub(q)) / 9).clamp(1, 10);
             codecs::gif::encode_single_frame(img, strength)
         }
-        ImageFormat::Svg => Err(ZippixError::Encode("位图无法转换为矢量 SVG".into())),
+        ImageFormat::Svg => Err(ZippixError::Encode(
+            "Cannot convert raster image to vector SVG".into(),
+        )),
     }
 }
 
@@ -563,9 +671,12 @@ fn encode_target_size(
     img: &DecodedImage,
     target: ImageFormat,
     max_bytes: u64,
+    meta: &EncodeMetadata,
 ) -> Result<Vec<u8>, ZippixError> {
     if max_bytes == 0 {
-        return Err(ZippixError::InvalidOptions("目标大小必须大于 0".into()));
+        return Err(ZippixError::InvalidOptions(
+            "Target size must be greater than 0".into(),
+        ));
     }
 
     let mut lo: u8 = 5;
@@ -578,7 +689,7 @@ fn encode_target_size(
             break;
         }
         let mid = lo + (hi - lo) / 2;
-        let data = encode_at_quality(img, target, mid)?;
+        let data = encode_at_quality(img, target, mid, meta)?;
         let len = data.len() as u64;
         if smallest.as_ref().is_none_or(|s| len < s.len() as u64) {
             smallest = Some(data.clone());
@@ -598,11 +709,21 @@ fn encode_target_size(
     }
 
     if let Some(found) = best {
-        return Ok(found);
+        let finalized = if target == ImageFormat::Png {
+            codecs::png::finalize_indexed_png(found)
+        } else {
+            found
+        };
+        return Ok(finalized);
     }
 
     // Try absolute minimum quality once if we didn't test q=5
-    let min_data = encode_at_quality(img, target, 5)?;
+    let raw_min_data = encode_at_quality(img, target, 5, meta)?;
+    let min_data = if target == ImageFormat::Png {
+        codecs::png::finalize_indexed_png(raw_min_data)
+    } else {
+        raw_min_data
+    };
     if (min_data.len() as u64) <= max_bytes {
         return Ok(min_data);
     }

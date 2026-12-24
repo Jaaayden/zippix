@@ -61,10 +61,12 @@ export async function getDesktopCapabilities(): Promise<PlatformCapabilities> {
 
 export async function loadDesktopSettings(): Promise<AppSettings> {
   return {
+    lang: 'en',
     theme: 'system',
     suffix: '-zippix',
     threads: 0,
     preserveExif: false,
+    preserveIcc: true,
     autoCheckUpdate: true,
     autoDownloadUpdate: false,
     skippedVersion: null,
@@ -73,11 +75,23 @@ export async function loadDesktopSettings(): Promise<AppSettings> {
 
 export async function saveDesktopSettings(_settings: AppSettings): Promise<void> {}
 
+export async function setDesktopWindowTitle(_title: string): Promise<void> {}
+
 export async function scanDesktopPaths(_paths: string[]): Promise<ScannedFile[]> {
   return [];
 }
 
-export async function pickDesktopFiles(): Promise<string[]> {
+export async function takeDesktopPendingOpenPaths(): Promise<string[]> {
+  return [];
+}
+
+export async function listenDesktopOpenPaths(
+  _onPaths: (paths: string[]) => void
+): Promise<() => void> {
+  return () => {};
+}
+
+export async function pickDesktopFiles(_filterName?: string): Promise<string[]> {
   return [];
 }
 

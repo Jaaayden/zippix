@@ -1,6 +1,8 @@
+import { useEffect } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
+  Languages,
   Loader2,
   Monitor,
   Moon,
@@ -8,8 +10,10 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type {
   AppSettings,
+  Language,
   PlatformCapabilities,
   ThemeMode,
   UpdateState,
@@ -32,10 +36,9 @@ interface SettingsModalProps {
   onOpenExternalUrl: (url: string) => void;
 }
 
-const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
-  { value: 'light', label: '浅色', icon: Sun },
-  { value: 'dark', label: '深色', icon: Moon },
-  { value: 'system', label: '跟随系统', icon: Monitor },
+const LANGUAGE_OPTIONS: Array<{ value: Language; label: string }> = [
+  { value: 'en', label: 'English' },
+  { value: 'zh-CN', label: '简体中文' },
 ];
 
 export function SettingsModal({
@@ -51,6 +54,17 @@ export function SettingsModal({
   onOpenUpdateModal,
   onOpenExternalUrl,
 }: SettingsModalProps) {
+  const { dict } = useI18n();
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const isChecking = updateState.status === 'checking';
@@ -58,6 +72,12 @@ export function SettingsModal({
     updateState.status === 'available' ||
     updateState.status === 'downloading' ||
     updateState.status === 'ready';
+
+  const themeOptions: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
+    { value: 'light', label: dict.settings.themeLight, icon: Sun },
+    { value: 'dark', label: dict.settings.themeDark, icon: Moon },
+    { value: 'system', label: dict.settings.themeSystem, icon: Monitor },
+  ];
 
   return (
     <div
@@ -75,30 +95,61 @@ export function SettingsModal({
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
-            设置
+            {dict.settings.title}
           </h2>
           <button
             type="button"
             onClick={onClose}
             className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
-            aria-label="关闭"
+            aria-label={dict.app.close}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="space-y-4 text-sm">
+          {/* Language */}
+          <div>
+            <div className="mb-1 flex items-center gap-1.5 font-medium" style={{ color: 'var(--text-primary)' }}>
+              <Languages className="h-3.5 w-3.5" style={{ color: 'var(--text-secondary)' }} />
+              {dict.settings.language}
+            </div>
+            <p className="mb-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {dict.settings.languageDesc}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {LANGUAGE_OPTIONS.map(({ value, label }) => {
+                const active = settings.lang === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => onChange({ ...settings, lang: value })}
+                    className="flex cursor-pointer items-center justify-center rounded-xl border px-3 py-2 text-xs font-medium transition-colors"
+                    style={{
+                      background: active ? 'var(--accent-soft)' : 'var(--bg-input)',
+                      borderColor: active ? 'var(--accent)' : 'var(--border-color)',
+                      color: active ? 'var(--accent)' : 'var(--text-primary)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Theme */}
           <div>
             <div className="mb-1 font-medium" style={{ color: 'var(--text-primary)' }}>
-              外观
+              {dict.settings.theme}
             </div>
             <p className="mb-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
-              选择界面浅色、深色，或与系统设置一致。
+              {dict.settings.themeDesc}
             </p>
             <div className="grid grid-cols-3 gap-2">
-              {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
+              {themeOptions.map(({ value, label, icon: Icon }) => {
                 const active = settings.theme === value;
                 return (
                   <button
@@ -124,12 +175,12 @@ export function SettingsModal({
           <div>
             <div className="mb-1 flex items-center justify-between">
               <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                并发线程数
+                {dict.settings.threads}
               </span>
               <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                 {settings.threads === 0
-                  ? `自动（建议 ${Math.max(1, capabilities.cpuCount - 1)} 核）`
-                  : `${settings.threads} 线程`}
+                  ? dict.settings.threadsAuto(Math.max(1, capabilities.cpuCount - 1))
+                  : dict.settings.threadsCount(settings.threads)}
               </span>
             </div>
             <input
@@ -142,22 +193,22 @@ export function SettingsModal({
               className="zippix-slider"
             />
             <div className="mt-1 flex justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              <span>自动</span>
+              <span>{dict.settings.threadsAutoLabel}</span>
               <span>{Math.max(4, Math.min(capabilities.cpuCount, 16))}</span>
             </div>
           </div>
 
           {/* Preserve EXIF */}
           <label
-            className="flex cursor-pointer items-center justify-between rounded-xl border px-3.5 py-2.5"
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5"
             style={{ borderColor: 'var(--border-color)' }}
           >
             <div>
               <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                保留 EXIF 元数据
+                {dict.settings.preserveExif}
               </div>
               <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                默认移除拍摄信息以进一步减小体积（方向会自动扶正）
+                {dict.settings.preserveExifDesc}
               </div>
             </div>
             <input
@@ -168,13 +219,34 @@ export function SettingsModal({
             />
           </label>
 
+          {/* Preserve ICC */}
+          <label
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5"
+            style={{ borderColor: 'var(--border-color)' }}
+          >
+            <div>
+              <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                {dict.settings.preserveIcc}
+              </div>
+              <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                {dict.settings.preserveIccDesc}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.preserveIcc}
+              onChange={(e) => onChange({ ...settings, preserveIcc: e.target.checked })}
+              className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+            />
+          </label>
+
           {/* Software Updates */}
           <div
             className="space-y-2.5 rounded-xl border p-3.5"
             style={{ borderColor: 'var(--border-color)' }}
           >
             <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
-              软件更新
+              {dict.settings.updates}
             </div>
 
             {isDesktop ? (
@@ -182,7 +254,9 @@ export function SettingsModal({
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-xs">
-                      <span style={{ color: 'var(--text-secondary)' }}>当前版本</span>
+                      <span style={{ color: 'var(--text-secondary)' }}>
+                        {dict.settings.currentVersion}
+                      </span>
                       <span
                         className="rounded px-1.5 py-0.5 font-mono text-[11px] font-medium"
                         style={{
@@ -200,7 +274,7 @@ export function SettingsModal({
                         style={{ color: 'var(--success)' }}
                       >
                         <CheckCircle2 className="h-3 w-3 shrink-0" />
-                        <span>已是最新版本</span>
+                        <span>{dict.settings.upToDate}</span>
                       </div>
                     )}
                     {updateState.status === 'error' && updateState.error && (
@@ -209,7 +283,7 @@ export function SettingsModal({
                         style={{ color: 'var(--danger)' }}
                         title={updateState.error}
                       >
-                        检查失败：{updateState.error}
+                        {dict.settings.checkFailed(updateState.error)}
                       </div>
                     )}
                   </div>
@@ -229,7 +303,7 @@ export function SettingsModal({
                     ) : (
                       <RefreshCw className="h-3.5 w-3.5" />
                     )}
-                    {isChecking ? '检查中…' : '检查更新'}
+                    {isChecking ? dict.settings.checking : dict.settings.checkNow}
                   </button>
                 </div>
 
@@ -249,14 +323,13 @@ export function SettingsModal({
                   >
                     <span className="truncate font-medium">
                       {updateState.status === 'ready'
-                        ? `v${updateState.info.version} 已下载就绪`
+                        ? dict.settings.readyBanner(updateState.info.version)
                         : updateState.status === 'downloading'
-                          ? `正在下载 v${updateState.info.version}${
-                              updateState.progress?.percent != null
-                                ? `（${updateState.progress.percent}%）`
-                                : '…'
-                            }`
-                          : `发现新版本 v${updateState.info.version}`}
+                          ? dict.settings.downloadingBanner(
+                              updateState.info.version,
+                              updateState.progress?.percent ?? null
+                            )
+                          : dict.settings.availableBanner(updateState.info.version)}
                     </span>
                     <button
                       type="button"
@@ -269,7 +342,9 @@ export function SettingsModal({
                             : 'var(--accent)',
                       }}
                     >
-                      {updateState.status === 'ready' ? '立即重启更新' : '查看更新'}
+                      {updateState.status === 'ready'
+                        ? dict.settings.restartToUpdate
+                        : dict.settings.viewUpdate}
                     </button>
                   </div>
                 )}
@@ -280,7 +355,7 @@ export function SettingsModal({
                 >
                   <label className="flex cursor-pointer items-center justify-between gap-2">
                     <span className="text-xs" style={{ color: 'var(--text-primary)' }}>
-                      启动时自动检查更新
+                      {dict.settings.autoCheck}
                     </span>
                     <input
                       type="checkbox"
@@ -300,7 +375,7 @@ export function SettingsModal({
                     }`}
                   >
                     <span className="text-xs" style={{ color: 'var(--text-primary)' }}>
-                      发现新版本后自动静默下载
+                      {dict.settings.autoDownload}
                     </span>
                     <input
                       type="checkbox"
@@ -316,7 +391,7 @@ export function SettingsModal({
                   {settings.skippedVersion && (
                     <div className="flex items-center justify-between pt-0.5 text-[11px]">
                       <span style={{ color: 'var(--text-muted)' }}>
-                        已跳过版本 v{settings.skippedVersion}
+                        {dict.settings.skippedVersion(settings.skippedVersion)}
                       </span>
                       <button
                         type="button"
@@ -324,7 +399,7 @@ export function SettingsModal({
                         className="cursor-pointer font-medium hover:underline"
                         style={{ color: 'var(--accent)' }}
                       >
-                        取消跳过
+                        {dict.settings.unskip}
                       </button>
                     </div>
                   )}
@@ -333,11 +408,7 @@ export function SettingsModal({
             ) : (
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span style={{ color: 'var(--text-secondary)' }}>
-                  当前版本{' '}
-                  <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
-                    v{appVersion}
-                  </span>
-                  （网页版 PWA 自动更新）
+                  {dict.settings.webVersionLabel(appVersion)}
                 </span>
                 <button
                   type="button"
@@ -346,7 +417,7 @@ export function SettingsModal({
                   style={{ color: 'var(--accent)' }}
                 >
                   <ExternalLink className="h-3 w-3" />
-                  桌面版
+                  {dict.settings.desktopBuilds}
                 </button>
               </div>
             )}
@@ -357,7 +428,7 @@ export function SettingsModal({
           className="mt-4 flex items-center justify-between border-t pt-3 text-xs"
           style={{ borderColor: 'var(--border-color)', color: 'var(--text-muted)' }}
         >
-          <span>Zippix 疾压 v{appVersion} · GPL-3.0 开源</span>
+          <span>{dict.settings.footer(appVersion)}</span>
           <button
             type="button"
             onClick={() => onOpenExternalUrl(REPO_URL)}

@@ -1,3 +1,7 @@
+export type Language = 'en' | 'zh-CN';
+
+export type TaskFilter = 'all' | 'done' | 'skipped' | 'attention' | 'error';
+
 export type ImageFormat =
   | 'jpeg'
   | 'png'
@@ -41,13 +45,16 @@ export interface CompressSettings {
 }
 
 export interface AppSettings {
+  lang: Language;
   theme: ThemeMode;
   suffix: string;
   threads: number; // 0 = auto
   preserveExif: boolean;
+  preserveIcc: boolean;
   autoCheckUpdate: boolean;
   autoDownloadUpdate: boolean;
   skippedVersion: string | null;
+  compressSettings?: Partial<CompressSettings>;
 }
 
 export type UpdateStatus =
@@ -134,6 +141,7 @@ export interface EngineCompressOptions {
     | { kind: 'targetSize'; maxBytes: number };
   targetFormat: TargetFormat;
   preserveExif: boolean;
+  preserveIcc: boolean;
 }
 
 export interface PreviewData {

@@ -1,12 +1,15 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 use rayon::prelude::*;
+use serde::Serialize;
 use tempfile::NamedTempFile;
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 use zippix_core::{
     compress_bytes, CompressOptions, CompressionMode, ImageFormat, ResizeMode, ResizeOptions,
     TargetFormat,
@@ -42,8 +45,18 @@ enum CliFit {
     Crop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliLang {
+    En,
+    Zh,
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "zippix", version, about = "Zippix (疾压) — High-speed batch image compressor")]
+#[command(
+    name = "zippix",
+    version,
+    about = "Zippix — Fast, lightweight, 100% local batch image compressor & converter"
+)]
 struct Args {
     /// Input files or directories
     #[arg(required = true)]
@@ -73,21 +86,90 @@ struct Args {
     #[arg(long, value_enum, default_value_t = CliFit::Contain)]
     fit: CliFit,
 
-    /// Output directory (default: same folder as input)
+    /// Output directory (default: same folder as input; mirrors subdirectories unless --flatten)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
+    /// Flatten subdirectory structure when writing into --output
+    #[arg(long)]
+    flatten: bool,
+
     /// Filename suffix when saving to same/custom directory
-    #[arg(long, default_value = "-zippix")]
+    #[arg(long, default_value = "-zippix", allow_hyphen_values = true)]
     suffix: String,
 
     /// Overwrite original files atomically
     #[arg(long)]
     overwrite: bool,
 
+    /// Preserve EXIF metadata (orientation is automatically normalized to 1)
+    #[arg(long)]
+    preserve_exif: bool,
+
+    /// Strip embedded ICC color profiles (profiles are kept by default for color accuracy)
+    #[arg(long)]
+    strip_icc: bool,
+
     /// Number of worker threads (0 = auto)
     #[arg(short = 'j', long, default_value_t = 0)]
     threads: usize,
+
+    /// Output structured JSON summary to stdout
+    #[arg(long)]
+    json: bool,
+
+    /// Output language (overrides ZIPPIX_LANG; defaults to en)
+    #[arg(long, value_enum)]
+    lang: Option<CliLang>,
+}
+
+#[derive(Debug, Clone)]
+struct CollectedFile {
+    path: PathBuf,
+    rel_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonItemResult {
+    input: String,
+    output: Option<String>,
+    status: &'static str, // "done" | "skipped" | "error"
+    input_bytes: u64,
+    output_bytes: Option<u64>,
+    saved_bytes: Option<i64>,
+    saved_percent: Option<f64>,
+    input_format: Option<ImageFormat>,
+    output_format: Option<ImageFormat>,
+    width: Option<u32>,
+    height: Option<u32>,
+    elapsed_ms: u64,
+    note: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonSummary {
+    ok: usize,
+    skipped: usize,
+    failed: usize,
+    total_input_bytes: u64,
+    total_output_bytes: u64,
+    saved_bytes: i64,
+    saved_percent: f64,
+    elapsed_ms: u64,
+    items: Vec<JsonItemResult>,
+}
+
+fn resolve_lang(flag: Option<CliLang>, env_val: Option<&str>) -> CliLang {
+    if let Some(l) = flag {
+        return l;
+    }
+    match env_val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("zh" | "zh-cn" | "zh_cn" | "cn") => CliLang::Zh,
+        _ => CliLang::En,
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -100,20 +182,52 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn collect_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
+fn should_skip_dir(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    name.starts_with('.')
+        || matches!(name, "node_modules" | "target" | "__MACOSX" | "__pycache__")
+}
+
+fn collect_files(inputs: &[PathBuf]) -> Vec<CollectedFile> {
+    let dir_count = inputs.iter().filter(|p| p.is_dir()).count();
     let mut files = Vec::new();
     for input in inputs {
         if input.is_file() {
-            files.push(input.clone());
+            files.push(CollectedFile {
+                path: input.clone(),
+                rel_path: None,
+            });
         } else if input.is_dir() {
-            for entry in WalkDir::new(input).into_iter().filter_map(Result::ok) {
+            let base_name = if dir_count > 1 {
+                input.file_name().map(PathBuf::from)
+            } else {
+                None
+            };
+            let walker = WalkDir::new(input)
+                .into_iter()
+                .filter_entry(|e| !should_skip_dir(e));
+            for entry in walker.filter_map(Result::ok) {
                 if !entry.file_type().is_file() {
                     continue;
                 }
                 let path = entry.path();
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     if ImageFormat::from_extension(ext).is_some() {
-                        files.push(path.to_path_buf());
+                        let stripped = path.strip_prefix(input).ok().map(PathBuf::from);
+                        let rel_path = match (&base_name, stripped) {
+                            (Some(base), Some(rp)) => Some(base.join(rp)),
+                            (None, Some(rp)) => Some(rp),
+                            _ => None,
+                        };
+                        files.push(CollectedFile {
+                            path: path.to_path_buf(),
+                            rel_path,
+                        });
                     }
                 }
             }
@@ -126,7 +240,6 @@ fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    use std::io::Write;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist(target).map_err(|e| e.error)?;
@@ -135,8 +248,10 @@ fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
 
 fn resolve_output_path(
     input: &Path,
+    rel_path: Option<&Path>,
     out_fmt: ImageFormat,
     output_dir: Option<&Path>,
+    flatten: bool,
     suffix: &str,
     overwrite: bool,
 ) -> PathBuf {
@@ -155,23 +270,76 @@ fn resolve_output_path(
         return input.with_extension(new_ext);
     }
 
-    let dir = output_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
     let same_ext = orig_ext == new_ext || (orig_ext == "jpeg" && new_ext == "jpg");
     let effective_suffix = if same_ext && suffix.is_empty() && output_dir.is_none() {
         "-zippix"
     } else {
         suffix
     };
+
+    let dir = match output_dir {
+        Some(base) => {
+            if !flatten {
+                if let Some(rel) = rel_path {
+                    if let Some(parent) = rel.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            base.join(parent)
+                        } else {
+                            base.to_path_buf()
+                        }
+                    } else {
+                        base.to_path_buf()
+                    }
+                } else {
+                    base.to_path_buf()
+                }
+            } else {
+                base.to_path_buf()
+            }
+        }
+        None => input
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+    };
+
     dir.join(format!("{stem}{effective_suffix}.{new_ext}"))
 }
 
 fn main() {
     let args = Args::parse();
+    let env_lang = std::env::var("ZIPPIX_LANG").ok();
+    let lang = resolve_lang(args.lang, env_lang.as_deref());
+    let is_zh = lang == CliLang::Zh;
+
     let files = collect_files(&args.inputs);
     if files.is_empty() {
-        eprintln!("未找到可处理的图片文件");
+        if args.json {
+            let empty = JsonSummary {
+                ok: 0,
+                skipped: 0,
+                failed: 0,
+                total_input_bytes: 0,
+                total_output_bytes: 0,
+                saved_bytes: 0,
+                saved_percent: 0.0,
+                elapsed_ms: 0,
+                items: Vec::new(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&empty).unwrap_or_default()
+            );
+        } else {
+            eprintln!(
+                "{}",
+                if is_zh {
+                    "未找到可处理的图片文件"
+                } else {
+                    "No supported image files found"
+                }
+            );
+        }
         std::process::exit(1);
     }
 
@@ -207,21 +375,52 @@ fn main() {
         },
         mode,
         target_format: args.format.into(),
-        preserve_exif: false,
+        preserve_exif: args.preserve_exif,
+        preserve_icc: !args.strip_icc,
     };
 
     let started = Instant::now();
     let total_in = AtomicU64::new(0);
     let total_out = AtomicU64::new(0);
     let ok_count = AtomicUsize::new(0);
+    let skip_count = AtomicUsize::new(0);
     let fail_count = AtomicUsize::new(0);
+    let json_items: Mutex<Vec<JsonItemResult>> = Mutex::new(Vec::with_capacity(files.len()));
 
-    files.par_iter().for_each(|path| {
+    files.par_iter().for_each(|entry| {
+        let path = &entry.path;
         let item_start = Instant::now();
         let data = match fs::read(path) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("[失败] {} — 读取失败: {e}", path.display());
+                let err_msg = if is_zh {
+                    format!("读取失败: {e}")
+                } else {
+                    format!("Read failed: {e}")
+                };
+                if args.json {
+                    if let Ok(mut list) = json_items.lock() {
+                        list.push(JsonItemResult {
+                            input: path.to_string_lossy().to_string(),
+                            output: None,
+                            status: "error",
+                            input_bytes: 0,
+                            output_bytes: None,
+                            saved_bytes: None,
+                            saved_percent: None,
+                            input_format: None,
+                            output_format: None,
+                            width: None,
+                            height: None,
+                            elapsed_ms: item_start.elapsed().as_millis() as u64,
+                            note: None,
+                            error: Some(err_msg),
+                        });
+                    }
+                } else {
+                    let tag = if is_zh { "失败" } else { "ERR" };
+                    eprintln!("[{tag}] {} — {err_msg}", path.display());
+                }
                 fail_count.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -232,13 +431,42 @@ fn main() {
             Ok(outcome) => {
                 let out_path = resolve_output_path(
                     path,
+                    entry.rel_path.as_deref(),
                     outcome.output_format,
                     args.output.as_deref(),
+                    args.flatten,
                     &args.suffix,
                     args.overwrite,
                 );
                 if let Err(e) = write_atomic(&out_path, &outcome.bytes) {
-                    eprintln!("[失败] {} — 写入失败: {e}", out_path.display());
+                    let err_msg = if is_zh {
+                        format!("写入失败: {e}")
+                    } else {
+                        format!("Write failed: {e}")
+                    };
+                    if args.json {
+                        if let Ok(mut list) = json_items.lock() {
+                            list.push(JsonItemResult {
+                                input: path.to_string_lossy().to_string(),
+                                output: Some(out_path.to_string_lossy().to_string()),
+                                status: "error",
+                                input_bytes: in_len,
+                                output_bytes: None,
+                                saved_bytes: None,
+                                saved_percent: None,
+                                input_format: Some(outcome.input_format),
+                                output_format: Some(outcome.output_format),
+                                width: Some(outcome.output_width),
+                                height: Some(outcome.output_height),
+                                elapsed_ms: item_start.elapsed().as_millis() as u64,
+                                note: outcome.note,
+                                error: Some(err_msg),
+                            });
+                        }
+                    } else {
+                        let tag = if is_zh { "失败" } else { "ERR" };
+                        eprintln!("[{tag}] {} — {err_msg}", out_path.display());
+                    }
                     fail_count.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -248,32 +476,87 @@ fn main() {
                 let out_len = outcome.bytes.len() as u64;
                 total_in.fetch_add(in_len, Ordering::Relaxed);
                 total_out.fetch_add(out_len, Ordering::Relaxed);
-                ok_count.fetch_add(1, Ordering::Relaxed);
-
-                let pct = if in_len > 0 {
-                    (1.0 - (out_len as f64 / in_len as f64)) * 100.0
+                let elapsed_ms = item_start.elapsed().as_millis() as u64;
+                let saved_bytes = in_len as i64 - out_len as i64;
+                let saved_pct = if in_len > 0 {
+                    (saved_bytes as f64 / in_len as f64) * 100.0
                 } else {
                     0.0
                 };
-                let tag = if outcome.skipped_no_savings {
-                    "最优"
+                if outcome.skipped_no_savings {
+                    skip_count.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    "完成"
-                };
-                println!(
-                    "[{tag}] {} -> {} | {} -> {} ({:+.1}%) | {}x{} | {} ms",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-                    out_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-                    format_bytes(in_len),
-                    format_bytes(out_len),
-                    -pct,
-                    outcome.output_width,
-                    outcome.output_height,
-                    item_start.elapsed().as_millis(),
-                );
+                    ok_count.fetch_add(1, Ordering::Relaxed);
+                }
+
+                if args.json {
+                    if let Ok(mut list) = json_items.lock() {
+                        list.push(JsonItemResult {
+                            input: path.to_string_lossy().to_string(),
+                            output: Some(out_path.to_string_lossy().to_string()),
+                            status: if outcome.skipped_no_savings {
+                                "skipped"
+                            } else {
+                                "done"
+                            },
+                            input_bytes: in_len,
+                            output_bytes: Some(out_len),
+                            saved_bytes: Some(saved_bytes),
+                            saved_percent: Some((saved_pct * 10.0).round() / 10.0),
+                            input_format: Some(outcome.input_format),
+                            output_format: Some(outcome.output_format),
+                            width: Some(outcome.output_width),
+                            height: Some(outcome.output_height),
+                            elapsed_ms,
+                            note: outcome.note,
+                            error: None,
+                        });
+                    }
+                } else {
+                    let tag = match (outcome.skipped_no_savings, is_zh) {
+                        (true, true) => "最优",
+                        (false, true) => "完成",
+                        (true, false) => "OPT",
+                        (false, false) => "OK",
+                    };
+                    println!(
+                        "[{tag}] {} -> {} | {} -> {} ({:+.1}%) | {}x{} | {} ms",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                        out_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                        format_bytes(in_len),
+                        format_bytes(out_len),
+                        -saved_pct,
+                        outcome.output_width,
+                        outcome.output_height,
+                        elapsed_ms,
+                    );
+                }
             }
             Err(e) => {
-                eprintln!("[失败] {} — {e}", path.display());
+                let err_msg = e.to_string();
+                if args.json {
+                    if let Ok(mut list) = json_items.lock() {
+                        list.push(JsonItemResult {
+                            input: path.to_string_lossy().to_string(),
+                            output: None,
+                            status: "error",
+                            input_bytes: in_len,
+                            output_bytes: None,
+                            saved_bytes: None,
+                            saved_percent: None,
+                            input_format: None,
+                            output_format: None,
+                            width: None,
+                            height: None,
+                            elapsed_ms: item_start.elapsed().as_millis() as u64,
+                            note: None,
+                            error: Some(err_msg),
+                        });
+                    }
+                } else {
+                    let tag = if is_zh { "失败" } else { "ERR" };
+                    eprintln!("[{tag}] {} — {err_msg}", path.display());
+                }
                 fail_count.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -282,18 +565,150 @@ fn main() {
     let elapsed = started.elapsed();
     let tin = total_in.load(Ordering::Relaxed);
     let tout = total_out.load(Ordering::Relaxed);
+    let ok = ok_count.load(Ordering::Relaxed);
+    let skipped = skip_count.load(Ordering::Relaxed);
+    let failed = fail_count.load(Ordering::Relaxed);
+    let saved_bytes = tin as i64 - tout as i64;
     let saved_pct = if tin > 0 {
-        (1.0 - (tout as f64 / tin as f64)) * 100.0
+        (saved_bytes as f64 / tin as f64) * 100.0
     } else {
         0.0
     };
-    println!(
-        "\n总计：成功 {} / 失败 {} | {} -> {}（节省 {:.1}%）| 耗时 {:.2} s",
-        ok_count.load(Ordering::Relaxed),
-        fail_count.load(Ordering::Relaxed),
-        format_bytes(tin),
-        format_bytes(tout),
-        saved_pct,
-        elapsed.as_secs_f64(),
-    );
+
+    if args.json {
+        let mut items = json_items.into_inner().unwrap_or_default();
+        items.sort_by(|a, b| a.input.cmp(&b.input));
+        let summary = JsonSummary {
+            ok,
+            skipped,
+            failed,
+            total_input_bytes: tin,
+            total_output_bytes: tout,
+            saved_bytes,
+            saved_percent: (saved_pct * 10.0).round() / 10.0,
+            elapsed_ms: elapsed.as_millis() as u64,
+            items,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_default()
+        );
+    } else if is_zh {
+        println!(
+            "\n总计：完成 {} / 最优 {} / 失败 {} | {} -> {}（节省 {:.1}%）| 耗时 {:.2} s",
+            ok,
+            skipped,
+            failed,
+            format_bytes(tin),
+            format_bytes(tout),
+            saved_pct,
+            elapsed.as_secs_f64(),
+        );
+    } else {
+        println!(
+            "\nTotal: {} done / {} optimal / {} failed | {} -> {} (saved {:.1}%) | {:.2} s",
+            ok,
+            skipped,
+            failed,
+            format_bytes(tin),
+            format_bytes(tout),
+            saved_pct,
+            elapsed.as_secs_f64(),
+        );
+    }
+
+    if failed > 0 {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_lang_priority() {
+        assert_eq!(resolve_lang(None, None), CliLang::En);
+        assert_eq!(resolve_lang(None, Some("zh")), CliLang::Zh);
+        assert_eq!(resolve_lang(None, Some("zh-CN")), CliLang::Zh);
+        assert_eq!(resolve_lang(None, Some("en")), CliLang::En);
+        assert_eq!(resolve_lang(Some(CliLang::En), Some("zh")), CliLang::En);
+        assert_eq!(resolve_lang(Some(CliLang::Zh), Some("en")), CliLang::Zh);
+    }
+
+    #[test]
+    fn resolve_output_preserves_subdirs_unless_flattened() {
+        let input = Path::new("/photos/sub/nested/cat.png");
+        let rel = Path::new("sub/nested/cat.png");
+        let out_dir = Path::new("/out");
+
+        let preserved = resolve_output_path(
+            input,
+            Some(rel),
+            ImageFormat::Webp,
+            Some(out_dir),
+            false,
+            "-zippix",
+            false,
+        );
+        assert_eq!(
+            preserved,
+            PathBuf::from("/out/sub/nested/cat-zippix.webp")
+        );
+
+        let flattened = resolve_output_path(
+            input,
+            Some(rel),
+            ImageFormat::Webp,
+            Some(out_dir),
+            true,
+            "-zippix",
+            false,
+        );
+        assert_eq!(flattened, PathBuf::from("/out/cat-zippix.webp"));
+
+        let overwritten = resolve_output_path(
+            input,
+            Some(rel),
+            ImageFormat::Webp,
+            Some(out_dir),
+            false,
+            "-zippix",
+            true,
+        );
+        assert_eq!(overwritten, PathBuf::from("/photos/sub/nested/cat.webp"));
+    }
+
+    #[test]
+    fn json_summary_serializes_camel_case() {
+        let summary = JsonSummary {
+            ok: 1,
+            skipped: 0,
+            failed: 0,
+            total_input_bytes: 1000,
+            total_output_bytes: 400,
+            saved_bytes: 600,
+            saved_percent: 60.0,
+            elapsed_ms: 42,
+            items: vec![JsonItemResult {
+                input: "a.png".into(),
+                output: Some("a-zippix.webp".into()),
+                status: "done",
+                input_bytes: 1000,
+                output_bytes: Some(400),
+                saved_bytes: Some(600),
+                saved_percent: Some(60.0),
+                input_format: Some(ImageFormat::Png),
+                output_format: Some(ImageFormat::Webp),
+                width: Some(100),
+                height: Some(80),
+                elapsed_ms: 42,
+                note: None,
+                error: None,
+            }],
+        };
+        let val: serde_json::Value = serde_json::to_value(summary).unwrap();
+        assert_eq!(val["totalInputBytes"], 1000);
+        assert_eq!(val["items"][0]["savedPercent"], 60.0);
+    }
 }

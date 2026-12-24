@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use fast_image_resize as fir;
-use fir::images::Image;
+use fir::images::{Image, ImageRef};
 use fir::{CropBox, FilterType, PixelType, ResizeAlg, ResizeOptions as FirResizeOptions, Resizer};
 
 use crate::{DecodedImage, ResizeMode, ResizeOptions, ZippixError};
@@ -41,7 +43,15 @@ pub fn compute_target_dimensions(
 }
 
 pub fn resize_image(img: &DecodedImage, opts: &ResizeOptions) -> Result<DecodedImage, ZippixError> {
-    resize_with_filter(img, opts, FilterType::Lanczos3)
+    resize_image_cow(img, opts).map(Cow::into_owned)
+}
+
+/// Zero-copy resize returning `Cow::Borrowed` when no resizing is needed.
+pub fn resize_image_cow<'a>(
+    img: &'a DecodedImage,
+    opts: &ResizeOptions,
+) -> Result<Cow<'a, DecodedImage>, ZippixError> {
+    resize_with_filter_cow(img, opts, FilterType::Lanczos3)
 }
 
 /// Fast bilinear resize optimized for lightweight UI thumbnails.
@@ -49,25 +59,25 @@ pub fn resize_image_fast(
     img: &DecodedImage,
     opts: &ResizeOptions,
 ) -> Result<DecodedImage, ZippixError> {
-    resize_with_filter(img, opts, FilterType::Bilinear)
+    resize_with_filter_cow(img, opts, FilterType::Bilinear).map(Cow::into_owned)
 }
 
-fn resize_with_filter(
-    img: &DecodedImage,
+fn resize_with_filter_cow<'a>(
+    img: &'a DecodedImage,
     opts: &ResizeOptions,
     filter: FilterType,
-) -> Result<DecodedImage, ZippixError> {
+) -> Result<Cow<'a, DecodedImage>, ZippixError> {
     if !opts.is_active() {
-        return Ok(img.clone());
+        return Ok(Cow::Borrowed(img));
     }
     let src_w = img.width;
     let src_h = img.height;
     let (dst_w, dst_h) = compute_target_dimensions(src_w, src_h, opts);
     if dst_w == src_w && dst_h == src_h {
-        return Ok(img.clone());
+        return Ok(Cow::Borrowed(img));
     }
 
-    let src_image = Image::from_vec_u8(src_w, src_h, img.rgba.clone(), PixelType::U8x4)
+    let src_image = ImageRef::new(src_w, src_h, &img.rgba, PixelType::U8x4)
         .map_err(|e| ZippixError::Resize(e.to_string()))?;
     let mut dst_image = Image::new(dst_w, dst_h, PixelType::U8x4);
 
@@ -104,9 +114,9 @@ fn resize_with_filter(
         .resize(&src_image, &mut dst_image, Some(&fir_opts))
         .map_err(|e| ZippixError::Resize(e.to_string()))?;
 
-    Ok(DecodedImage {
+    Ok(Cow::Owned(DecodedImage {
         width: dst_w,
         height: dst_h,
         rgba: dst_image.into_vec(),
-    })
+    }))
 }

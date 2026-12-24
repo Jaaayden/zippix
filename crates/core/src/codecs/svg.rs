@@ -7,7 +7,7 @@ pub fn svg_dimensions(input: &[u8]) -> Result<(u32, u32), ZippixError> {
     let opt = Options::default();
     let resolvers = Resolvers::default();
     let tree = Tree::from_data(input, &opt, &resolvers)
-        .map_err(|e| ZippixError::Decode(format!("SVG 解析失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("SVG parse failed: {e}")))?;
     let size = tree.size();
     Ok((size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32))
 }
@@ -20,7 +20,7 @@ pub fn render_to_rgba(
     let opt = Options::default();
     let resolvers = Resolvers::default();
     let tree = Tree::from_data(input, &opt, &resolvers)
-        .map_err(|e| ZippixError::Decode(format!("SVG 解析失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("SVG parse failed: {e}")))?;
     let orig = tree.size();
     let ow = orig.width().max(1.0);
     let oh = orig.height().max(1.0);
@@ -33,7 +33,7 @@ pub fn render_to_rgba(
     };
 
     let mut pixmap = Pixmap::new(w, h)
-        .ok_or_else(|| ZippixError::Decode("SVG 渲染尺寸过大或无效".into()))?;
+        .ok_or_else(|| ZippixError::Decode("SVG render dimensions too large or invalid".into()))?;
     let sx = w as f32 / ow;
     let sy = h as f32 / oh;
     let transform = Transform::from_scale(sx, sy);
@@ -62,9 +62,9 @@ pub fn render_to_rgba(
 /// whitespace, empty groups, and rounds numeric coordinates based on strength (0..=10).
 pub fn optimize_svg(input: &[u8], strength: u8) -> Result<Vec<u8>, ZippixError> {
     let text = std::str::from_utf8(input)
-        .map_err(|e| ZippixError::Decode(format!("SVG 编码不是有效 UTF-8：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("SVG is not valid UTF-8: {e}")))?;
     let doc = roxmltree::Document::parse(text)
-        .map_err(|e| ZippixError::Decode(format!("SVG XML 解析失败：{e}")))?;
+        .map_err(|e| ZippixError::Decode(format!("SVG XML parse failed: {e}")))?;
 
     let decimals: usize = match strength {
         0 => 4,

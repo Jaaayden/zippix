@@ -21,13 +21,13 @@ export default defineConfig(({ mode }) => {
       alias: isWeb
         ? [
             {
-              find: /^\.\/adapters\/tauriAdapter(\.ts)?$/,
+              find: /^(\.\.?\/)+adapters\/tauriAdapter(\.ts)?$/,
               replacement: path.resolve(__dirname, 'src/adapters/tauriAdapter.stub.ts'),
             },
           ]
         : [
             {
-              find: /^\.\/adapters\/webAdapter(\.ts)?$/,
+              find: /^(\.\.?\/)+adapters\/webAdapter(\.ts)?$/,
               replacement: path.resolve(__dirname, 'src/adapters/webAdapter.stub.ts'),
             },
           ],
@@ -41,9 +41,10 @@ export default defineConfig(({ mode }) => {
               registerType: 'autoUpdate',
               includeAssets: ['icon-192.png', 'icon-512.png'],
               manifest: {
-                name: 'Zippix — 疾压',
+                name: 'Zippix',
                 short_name: 'Zippix',
-                description: '开源、高性能、纯本地批量图片压缩与格式转换工具',
+                description:
+                  'Fast, lightweight, open-source 100% local batch image compressor and converter',
                 theme_color: '#4f5ff6',
                 background_color: '#09090b',
                 display: 'standalone',

@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use zippix_core::ImageFormat;
 
-pub fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(target: &Path, data: &[u8], durable: bool) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(data)?;
-    tmp.as_file().sync_all()?;
+    if durable {
+        tmp.as_file().sync_all()?;
+    }
     tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
 }

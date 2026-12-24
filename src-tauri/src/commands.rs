@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,8 +14,8 @@ use tauri::{AppHandle, Manager, State};
 use tempfile::TempDir;
 use walkdir::{DirEntry, WalkDir};
 use zippix_core::{
-    compress_bytes, decode_and_resize, detect_format, make_thumbnail_jpeg, platform_capabilities,
-    CompressOptions, DecodedImage, ImageFormat, ResizeMode, ResizeOptions,
+    compress_bytes, detect_format, make_thumbnail_jpeg, platform_capabilities, CompressOptions,
+    DecodedImage, ImageFormat, ResizeMode, ResizeOptions,
 };
 
 use crate::io::{make_unique_path, resolve_output_path, write_atomic};
@@ -24,6 +24,8 @@ pub struct AppState {
     pub active_batches: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub backup_dir: Mutex<Option<TempDir>>,
     pub backups: Mutex<HashMap<PathBuf, PathBuf>>,
+    pub pending_open_paths: Mutex<Vec<String>>,
+    pub frontend_ready: AtomicBool,
 }
 
 impl AppState {
@@ -32,6 +34,8 @@ impl AppState {
             active_batches: Mutex::new(HashMap::new()),
             backup_dir: Mutex::new(None),
             backups: Mutex::new(HashMap::new()),
+            pending_open_paths: Mutex::new(Vec::new()),
+            frontend_ready: AtomicBool::new(false),
         }
     }
 
@@ -44,7 +48,8 @@ impl AppState {
         }
         let mut dir_guard = self.backup_dir.lock().map_err(|e| e.to_string())?;
         if dir_guard.is_none() {
-            *dir_guard = Some(TempDir::new().map_err(|e| format!("创建临时备份目录失败：{e}"))?);
+            *dir_guard =
+                Some(TempDir::new().map_err(|e| format!("Failed to create backup dir: {e}"))?);
         }
         let dir = dir_guard.as_ref().unwrap().path();
         let file_name = format!(
@@ -56,9 +61,34 @@ impl AppState {
                 .unwrap_or("img")
         );
         let dst = dir.join(file_name);
-        fs::copy(original_path, &dst).map_err(|e| format!("备份原文件失败：{e}"))?;
+        fs::copy(original_path, &dst).map_err(|e| format!("Failed to back up original file: {e}"))?;
         backups.insert(original_path.to_path_buf(), dst.clone());
         Ok(dst)
+    }
+
+    /// Returns `true` if the frontend is already ready to receive an emitted event,
+    /// or `false` if paths were buffered until `take_pending_open_paths` is invoked.
+    pub fn push_open_paths(&self, paths: Vec<String>) -> bool {
+        if paths.is_empty() {
+            return self.frontend_ready.load(Ordering::SeqCst);
+        }
+        let Ok(mut pending) = self.pending_open_paths.lock() else {
+            return false;
+        };
+        if self.frontend_ready.load(Ordering::SeqCst) {
+            return true;
+        }
+        pending.extend(paths);
+        false
+    }
+
+    pub fn take_open_paths_and_mark_ready(&self) -> Vec<String> {
+        let Ok(mut pending) = self.pending_open_paths.lock() else {
+            self.frontend_ready.store(true, Ordering::SeqCst);
+            return Vec::new();
+        };
+        self.frontend_ready.store(true, Ordering::SeqCst);
+        std::mem::take(&mut *pending)
     }
 
     pub fn clear_backups(&self) {
@@ -80,6 +110,10 @@ pub struct DesktopCapabilities {
     pub cpu_count: usize,
 }
 
+fn default_lang() -> String {
+    "en".to_string()
+}
+
 fn default_theme() -> String {
     "system".to_string()
 }
@@ -88,13 +122,69 @@ fn default_suffix() -> String {
     "-zippix".to_string()
 }
 
-fn default_auto_check_update() -> bool {
+fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedCompressSettings {
+    #[serde(default)]
+    pub width: String,
+    #[serde(default)]
+    pub height: String,
+    #[serde(default = "default_true")]
+    pub keep_aspect_ratio: bool,
+    #[serde(default = "default_resize_mode")]
+    pub resize_mode: String,
+    #[serde(default = "default_compression_kind")]
+    pub compression_kind: String,
+    #[serde(default = "default_strength")]
+    pub strength: u8,
+    #[serde(default = "default_target_size_value")]
+    pub target_size_value: u64,
+    #[serde(default = "default_target_size_unit")]
+    pub target_size_unit: String,
+    #[serde(default = "default_target_format")]
+    pub target_format: String,
+    #[serde(default = "default_save_mode")]
+    pub save_mode: String,
+    #[serde(default)]
+    pub custom_dir: String,
+    #[serde(default = "default_web_save_mode")]
+    pub web_save_mode: String,
+}
+
+fn default_resize_mode() -> String {
+    "stretch".to_string()
+}
+fn default_compression_kind() -> String {
+    "strength".to_string()
+}
+fn default_strength() -> u8 {
+    2
+}
+fn default_target_size_value() -> u64 {
+    200
+}
+fn default_target_size_unit() -> String {
+    "KB".to_string()
+}
+fn default_target_format() -> String {
+    "original".to_string()
+}
+fn default_save_mode() -> String {
+    "originalDir".to_string()
+}
+fn default_web_save_mode() -> String {
+    "download".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_lang")]
+    pub lang: String,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_suffix")]
@@ -103,24 +193,31 @@ pub struct AppSettings {
     pub threads: usize,
     #[serde(default)]
     pub preserve_exif: bool,
-    #[serde(default = "default_auto_check_update")]
+    #[serde(default = "default_true")]
+    pub preserve_icc: bool,
+    #[serde(default = "default_true")]
     pub auto_check_update: bool,
     #[serde(default)]
     pub auto_download_update: bool,
     #[serde(default)]
     pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub compress_settings: Option<SavedCompressSettings>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            lang: default_lang(),
             theme: default_theme(),
             suffix: default_suffix(),
             threads: 0,
             preserve_exif: false,
-            auto_check_update: default_auto_check_update(),
+            preserve_icc: true,
+            auto_check_update: true,
             auto_download_update: false,
             skipped_version: None,
+            compress_settings: None,
         }
     }
 }
@@ -206,8 +303,8 @@ fn settings_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_config_dir()
-        .map_err(|e| format!("无法获取配置目录：{e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+        .map_err(|e| format!("Failed to resolve config dir: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
     Ok(dir.join("settings.json"))
 }
 
@@ -240,7 +337,8 @@ pub fn load_settings(app: AppHandle) -> AppSettings {
 pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
     let path = settings_file_path(&app)?;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    write_atomic(&path, json.as_bytes()).map_err(|e| format!("保存设置失败：{e}"))
+    write_atomic(&path, json.as_bytes(), true)
+        .map_err(|e| format!("Failed to save settings: {e}"))
 }
 
 fn should_skip_entry(entry: &DirEntry) -> bool {
@@ -285,6 +383,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
         } else if root.is_dir() {
             let base_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let walker = WalkDir::new(&root)
+                .sort_by_file_name()
                 .into_iter()
                 .filter_entry(|e| !should_skip_entry(e));
             for entry in walker.filter_map(Result::ok) {
@@ -336,7 +435,12 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
 pub async fn scan_paths(paths: Vec<String>) -> Result<Vec<ScannedFile>, String> {
     tauri::async_runtime::spawn_blocking(move || scan_paths_sync(paths))
         .await
-        .map_err(|e| format!("扫描目录任务失败：{e}"))
+        .map_err(|e| format!("Directory scan task failed: {e}"))
+}
+
+#[tauri::command]
+pub fn take_pending_open_paths(state: State<'_, AppState>) -> Vec<String> {
+    state.take_open_paths_and_mark_ready()
 }
 
 #[tauri::command]
@@ -394,16 +498,24 @@ pub async fn compress_batch(
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
         .build()
-        .map_err(|e| format!("初始化线程池失败：{e}"))?;
+        .map_err(|e| format!("Failed to initialize thread pool: {e}"))?;
 
+    let durable_write = output_config.mode == "overwrite";
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
+        let next_idx = AtomicUsize::new(0);
+        let worker_count = num_threads.min(prepared_sources.len().max(1));
         pool.install(|| {
-            prepared_sources.par_iter().for_each(|(task, read_path)| {
+            (0..worker_count).into_par_iter().for_each(|_| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= prepared_sources.len() {
+                    break;
+                }
+                let (task, read_path) = &prepared_sources[idx];
                 if cancel_flag.load(Ordering::Relaxed) {
                     let _ = on_event.send(BatchEvent::Cancelled {
                         id: task.id.clone(),
                     });
-                    return;
+                    continue;
                 }
                 let _ = on_event.send(BatchEvent::Started {
                     id: task.id.clone(),
@@ -414,9 +526,9 @@ pub async fn compress_batch(
                     Err(e) => {
                         let _ = on_event.send(BatchEvent::Failed {
                             id: task.id.clone(),
-                            error: format!("读取文件失败：{e}"),
+                            error: format!("Failed to read file: {e}"),
                         });
-                        return;
+                        continue;
                     }
                 };
 
@@ -424,7 +536,7 @@ pub async fn compress_batch(
                     let _ = on_event.send(BatchEvent::Cancelled {
                         id: task.id.clone(),
                     });
-                    return;
+                    continue;
                 }
 
                 match compress_bytes(&data, Some(&task.name), &options) {
@@ -439,19 +551,16 @@ pub async fn compress_batch(
                             custom_dir_path,
                             &output_config.suffix,
                         );
-                        if output_config.mode != "overwrite" {
-                            // Never silently clobber original source file in non-overwrite modes
-                            if out_path == orig_path {
-                                out_path = make_unique_path(out_path);
-                            }
+                        if output_config.mode != "overwrite" && out_path == orig_path {
+                            out_path = make_unique_path(out_path);
                         }
 
-                        if let Err(e) = write_atomic(&out_path, &outcome.bytes) {
+                        if let Err(e) = write_atomic(&out_path, &outcome.bytes, durable_write) {
                             let _ = on_event.send(BatchEvent::Failed {
                                 id: task.id.clone(),
-                                error: format!("写入输出文件失败：{e}"),
+                                error: format!("Failed to write output file: {e}"),
                             });
-                            return;
+                            continue;
                         }
 
                         if output_config.mode == "overwrite" && out_path != orig_path {
@@ -510,7 +619,7 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
         Command::new("open")
             .args(["-R", &path])
             .spawn()
-            .map_err(|e| format!("无法打开 Finder：{e}"))?;
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -518,7 +627,7 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
         Command::new("explorer")
             .arg(format!("/select,{}", path.replace('/', "\\")))
             .spawn()
-            .map_err(|e| format!("无法打开资源管理器：{e}"))?;
+            .map_err(|e| format!("Failed to open File Explorer: {e}"))?;
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -528,7 +637,7 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
         Command::new("xdg-open")
             .arg(dir)
             .spawn()
-            .map_err(|e| format!("无法打开文件管理器：{e}"))?;
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
         Ok(())
     }
 }
@@ -538,54 +647,58 @@ fn encode_data_url(bytes: &[u8], mime: &str) -> String {
     format!("data:{mime};base64,{b64}")
 }
 
-fn make_browser_safe_data_url(path: &Path, max_dim: u32) -> Result<String, String> {
-    let raw = fs::read(path).map_err(|e| format!("读取预览失败：{e}"))?;
+const MAX_NATIVE_PREVIEW_BYTES: usize = 48 * 1024 * 1024;
+const MAX_TRANSCODED_PREVIEW_DIM: u32 = 4096;
+
+fn make_browser_safe_data_url(path: &Path) -> Result<String, String> {
+    let raw = fs::read(path).map_err(|e| format!("Failed to read preview: {e}"))?;
     let name = path.file_name().and_then(|s| s.to_str());
     let fmt = detect_format(&raw, name).unwrap_or(ImageFormat::Png);
 
-    // SVG and small standard web formats can be sent directly if not exceeding max_dim check
-    if fmt == ImageFormat::Svg {
-        return Ok(encode_data_url(&raw, "image/svg+xml"));
-    }
-
-    // For HEIC / AVIF or large images, decode + downscale into lightweight PNG/JPEG preview
-    let needs_transcode = matches!(fmt, ImageFormat::Heic | ImageFormat::Avif) || raw.len() > 1_200_000;
-    if !needs_transcode {
+    let webview_native = matches!(
+        fmt,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Webp | ImageFormat::Gif | ImageFormat::Svg
+    );
+    if webview_native && raw.len() <= MAX_NATIVE_PREVIEW_BYTES {
         return Ok(encode_data_url(&raw, fmt.mime_type()));
     }
 
-    let resize = ResizeOptions {
-        width: Some(max_dim),
-        height: Some(max_dim),
-        keep_aspect_ratio: true,
-        mode: ResizeMode::Contain,
+    // HEIC, AVIF, or very large native files: decode and emit lossless fast PNG
+    // so the comparison modal never distorts the original with lossy JPEG re-encoding.
+    let (decoded, _) =
+        zippix_core::decode_to_rgba(&raw, name).map_err(|e| format!("Failed to build preview: {e}"))?;
+    let img = if decoded.width > MAX_TRANSCODED_PREVIEW_DIM
+        || decoded.height > MAX_TRANSCODED_PREVIEW_DIM
+    {
+        let resize = ResizeOptions {
+            width: Some(MAX_TRANSCODED_PREVIEW_DIM),
+            height: Some(MAX_TRANSCODED_PREVIEW_DIM),
+            keep_aspect_ratio: true,
+            mode: ResizeMode::Contain,
+        };
+        zippix_core::resize::resize_image(&decoded, &resize)
+            .map_err(|e| format!("Failed to resize preview: {e}"))?
+    } else {
+        decoded
     };
-    let (img, _, _, _) =
-        decode_and_resize(&raw, name, &resize).map_err(|e| format!("生成预览失败：{e}"))?;
     encode_preview_image(&img)
 }
 
 fn encode_preview_image(img: &DecodedImage) -> Result<String, String> {
-    if img.has_transparency() {
-        let png = zippix_core::codecs::png::encode_rgba_lossless(img)
-            .map_err(|e| format!("编码预览失败：{e}"))?;
-        Ok(encode_data_url(&png, "image/png"))
-    } else {
-        let jpg = zippix_core::codecs::jpeg::encode(img, 88)
-            .map_err(|e| format!("编码预览失败：{e}"))?;
-        Ok(encode_data_url(&jpg, "image/jpeg"))
-    }
+    let png = zippix_core::codecs::png::encode_rgba_fast_png(img)
+        .map_err(|e| format!("Failed to encode lossless preview: {e}"))?;
+    Ok(encode_data_url(&png, "image/png"))
 }
 
 const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB cap for list thumbnails
 
 fn make_thumbnail_data_url(path: &Path, max_dim: u32) -> Result<Option<String>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("读取缩略图信息失败：{e}"))?;
+    let meta = fs::metadata(path).map_err(|e| format!("Failed to read thumbnail info: {e}"))?;
     if meta.len() > MAX_THUMBNAIL_SOURCE_BYTES {
         return Ok(None);
     }
 
-    let raw = fs::read(path).map_err(|e| format!("读取缩略图失败：{e}"))?;
+    let raw = fs::read(path).map_err(|e| format!("Failed to read thumbnail: {e}"))?;
     let name = path.file_name().and_then(|s| s.to_str());
     let fmt = detect_format(&raw, name).unwrap_or(ImageFormat::Png);
 
@@ -597,7 +710,7 @@ fn make_thumbnail_data_url(path: &Path, max_dim: u32) -> Result<Option<String>, 
     }
 
     let thumb_jpg = make_thumbnail_jpeg(&raw, name, max_dim)
-        .map_err(|e| format!("生成缩略图失败：{e}"))?;
+        .map_err(|e| format!("Failed to generate thumbnail: {e}"))?;
     Ok(Some(encode_data_url(&thumb_jpg, "image/jpeg")))
 }
 
@@ -611,7 +724,7 @@ pub async fn read_thumbnail(path: String, max_size: u32) -> Result<Option<String
         make_thumbnail_data_url(p, max_size.clamp(48, 160))
     })
     .await
-    .map_err(|e| format!("缩略图任务失败：{e}"))?
+    .map_err(|e| format!("Thumbnail task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -630,15 +743,15 @@ pub async fn read_preview_data(
         .unwrap_or(orig);
     let out = PathBuf::from(&output_path);
     tauri::async_runtime::spawn_blocking(move || {
-        let original_data_url = make_browser_safe_data_url(&actual_orig, 1600)?;
-        let compressed_data_url = make_browser_safe_data_url(&out, 1600)?;
+        let original_data_url = make_browser_safe_data_url(&actual_orig)?;
+        let compressed_data_url = make_browser_safe_data_url(&out)?;
         Ok(PreviewResponse {
             original_data_url,
             compressed_data_url,
         })
     })
     .await
-    .map_err(|e| format!("预览任务失败：{e}"))?
+    .map_err(|e| format!("Preview task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -677,15 +790,57 @@ mod tests {
     fn app_settings_deserializes_legacy_json_with_defaults() {
         let legacy = r#"{"theme":"dark","suffix":"-min","threads":4,"preserveExif":true}"#;
         let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.lang, "en");
         assert_eq!(parsed.theme, "dark");
         assert_eq!(parsed.suffix, "-min");
         assert_eq!(parsed.threads, 4);
         assert!(parsed.preserve_exif);
+        assert!(parsed.preserve_icc);
         assert!(parsed.auto_check_update);
         assert!(!parsed.auto_download_update);
         assert_eq!(parsed.skipped_version, None);
+        assert_eq!(parsed.compress_settings, None);
 
+        assert_eq!(AppSettings::default().lang, "en");
+        assert!(AppSettings::default().preserve_icc);
         assert_eq!(AppSettings::default().suffix, "-zippix");
         assert!(AppSettings::default().auto_check_update);
+    }
+
+    #[test]
+    fn app_settings_roundtrips_compress_settings() {
+        let settings = AppSettings {
+            lang: "zh-CN".to_string(),
+            compress_settings: Some(SavedCompressSettings {
+                width: "1920".to_string(),
+                height: "".to_string(),
+                keep_aspect_ratio: true,
+                resize_mode: "crop".to_string(),
+                compression_kind: "targetSize".to_string(),
+                strength: 4,
+                target_size_value: 300,
+                target_size_unit: "KB".to_string(),
+                target_format: "webp".to_string(),
+                save_mode: "customDir".to_string(),
+                custom_dir: "/tmp/out".to_string(),
+                web_save_mode: "download".to_string(),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.lang, "zh-CN");
+        assert_eq!(back.compress_settings, settings.compress_settings);
+    }
+
+    #[test]
+    fn open_paths_buffers_until_frontend_ready() {
+        let state = AppState::new();
+        assert!(!state.push_open_paths(vec!["/tmp/a.png".into()]));
+        assert!(!state.push_open_paths(vec!["/tmp/b.jpg".into()]));
+        let drained = state.take_open_paths_and_mark_ready();
+        assert_eq!(drained, vec!["/tmp/a.png", "/tmp/b.jpg"]);
+        assert!(state.take_open_paths_and_mark_ready().is_empty());
+        assert!(state.push_open_paths(vec!["/tmp/c.webp".into()]));
     }
 }
