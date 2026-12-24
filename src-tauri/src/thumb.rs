@@ -649,7 +649,8 @@ mod tests {
             jpg_dec.height
         );
 
-        // 2. Transparent PNG (<= 96px)
+        // 2. Transparent PNG: ImageIO (macOS) resizes to <= 96px; fallback intentionally
+        //    passes through valid <= 32 KiB non-JPEG raster files to skip decode/encode overhead.
         let alpha_img = make_rgba_image(160, 120, true);
         let png_bytes = zippix_core::codecs::png::encode_rgba_fast_png(&alpha_img).unwrap();
         let png_path = dir.path().join("alpha.png");
@@ -657,7 +658,10 @@ mod tests {
         let png_tb = generate_thumbnail_for_path(&png_path, 96).expect("png thumb");
         assert!(matches!(png_tb.mime, "image/png" | "image/jpeg"));
         let (png_dec, _) = zippix_core::decode_to_rgba(&png_tb.bytes, None).unwrap();
+        #[cfg(target_os = "macos")]
         assert!(png_dec.width <= 96 && png_dec.height <= 96);
+        #[cfg(not(target_os = "macos"))]
+        assert!(png_dec.width <= 160 && png_dec.height <= 120);
 
         // 3. Small SVG stays SVG
         let svg_path = dir.path().join("icon.svg");
