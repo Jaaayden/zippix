@@ -106,8 +106,12 @@ jobs:
       - name: Build Windows desktop exe (no bundle)
         shell: pwsh
         run: |
-          pnpm tauri build --no-bundle --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p zippix-desktop --features tauri/custom-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p zippix-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows test binaries
         uses: actions/upload-artifact@v4
