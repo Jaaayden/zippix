@@ -20,6 +20,8 @@ export const zhCN: TranslationDict = {
     scanning: '正在扫描目录中的图片…',
     title: '拖入图片开始压缩',
     subtitleDesktop:
+      '支持 JPG / PNG / GIF / SVG / WebP / AVIF / HEIC · 拖入文件或文件夹',
+    subtitleDesktopMac:
       '支持 JPG / PNG / GIF / SVG / WebP / AVIF / HEIC · 拖入文件、文件夹或拖到程序坞图标',
     subtitleWeb:
       '支持 JPG / PNG / GIF / SVG / WebP / AVIF / HEIC · 纯浏览器本地处理 · 拖入文件或文件夹',

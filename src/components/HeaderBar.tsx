@@ -1,11 +1,9 @@
 import { ExternalLink, Loader2, Settings, Sparkles } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { UpdateState } from '../types';
+import { isMacPlatform } from '../utils/platform';
 
 const RELEASES_URL = 'https://github.com/Jaaayden/zippix/releases';
-
-const isMac =
-  typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
 
 interface HeaderBarProps {
   isDesktop: boolean;
@@ -111,7 +109,7 @@ export function HeaderBar({
         <button
           type="button"
           onClick={onOpenSettings}
-          title={`${dict.app.settings} (${isMac ? '⌘,' : 'Ctrl+,'})`}
+          title={`${dict.app.settings} (${isMacPlatform ? '⌘,' : 'Ctrl+,'})`}
           className="flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)]"
           style={{
             borderColor: 'var(--border-color)',

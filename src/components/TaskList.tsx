@@ -10,6 +10,7 @@ import {
 import { useI18n } from '../i18n';
 import type { ImageTask, TaskFilter } from '../types';
 import { formatBytes, formatRatio } from '../utils/format';
+import { isMacPlatform } from '../utils/platform';
 import { TASK_ROW_HEIGHT, TaskRow } from './TaskRow';
 
 const ROW_GAP = 6;
@@ -266,7 +267,11 @@ export function TaskList({
               {dict.dropzone.title}
             </div>
             <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              {isDesktop ? dict.dropzone.subtitleDesktop : dict.dropzone.subtitleWeb}
+              {isDesktop
+                ? isMacPlatform
+                  ? dict.dropzone.subtitleDesktopMac
+                  : dict.dropzone.subtitleDesktop
+                : dict.dropzone.subtitleWeb}
             </div>
           </div>
         ) : (

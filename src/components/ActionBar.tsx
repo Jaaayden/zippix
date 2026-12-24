@@ -1,5 +1,6 @@
 import { Archive, CheckCheck, FolderPlus, ImagePlus, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { isMacPlatform } from '../utils/platform';
 
 interface ActionBarProps {
   isDesktop: boolean;
@@ -16,9 +17,6 @@ interface ActionBarProps {
   onRecompressAll: () => void;
 }
 
-const isMac =
-  typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
-
 export function ActionBar({
   isDesktop,
   isRunning,
@@ -34,8 +32,8 @@ export function ActionBar({
   onRecompressAll,
 }: ActionBarProps) {
   const { dict } = useI18n();
-  const addImagesTitle = `${dict.actions.addImages} (${isMac ? '⌘O' : 'Ctrl+O'})`;
-  const addFolderTitle = `${dict.actions.addFolder} (${isMac ? '⇧⌘O' : 'Ctrl+Shift+O'})`;
+  const addImagesTitle = `${dict.actions.addImages} (${isMacPlatform ? '⌘O' : 'Ctrl+O'})`;
+  const addFolderTitle = `${dict.actions.addFolder} (${isMacPlatform ? '⇧⌘O' : 'Ctrl+Shift+O'})`;
 
   return (
     <div

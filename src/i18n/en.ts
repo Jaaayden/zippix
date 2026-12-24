@@ -18,6 +18,8 @@ export const en = {
     scanning: 'Scanning folder for images…',
     title: 'Drop images here to compress',
     subtitleDesktop:
+      'JPG / PNG / GIF / SVG / WebP / AVIF / HEIC · Drag files or folders here',
+    subtitleDesktopMac:
       'JPG / PNG / GIF / SVG / WebP / AVIF / HEIC · Drag files, folders, or onto the Dock icon',
     subtitleWeb:
       'JPG / PNG / GIF / SVG / WebP / AVIF / HEIC · 100% local in browser · Drag files or folders',
@@ -209,6 +211,7 @@ export type TranslationDict = {
     scanning: string;
     title: string;
     subtitleDesktop: string;
+    subtitleDesktopMac: string;
     subtitleWeb: string;
   };
   filters: {

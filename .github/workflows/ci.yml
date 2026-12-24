@@ -84,15 +84,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install NASM (for ravif-asm)
+      - name: Install Windows dependencies (nasm & libheif via vcpkg)
         shell: pwsh
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
             choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (Test-Path "C:\Program Files\NASM") {
               echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
             }
           }
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          echo "VCPKG_ROOT=$vcpkg" >> $env:GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV
+          echo "VCPKGRS_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV
+          & "$vcpkg\vcpkg.exe" install libheif --triplet x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$vcpkg\vcpkg.exe" integrate install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -108,9 +117,65 @@ jobs:
         run: |
           pnpm build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p zippix-desktop --features tauri/custom-protocol
+          cargo build --release -p zippix-desktop --features tauri/custom-protocol,heic-libheif
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p zippix-cli
+          cargo build --release -p zippix-cli --features heic-libheif
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify no VC++ runtime DLL imports
+        shell: pwsh
+        run: |
+          python -c @'
+          import struct, sys
+
+          def list_imports(path):
+              with open(path, "rb") as f:
+                  data = f.read()
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              assert data[pe_off:pe_off+4] == b"PE\0\0"
+              num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              dd_off = opt_off + (112 if magic == 0x20B else 96)
+              imp_rva, _ = struct.unpack_from("<II", data, dd_off + 8)
+              sec_off = opt_off + opt_size
+              secs = []
+              for i in range(num_sec):
+                  s = sec_off + i * 40
+                  vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
+                  secs.append((vaddr, max(vsize, rsize), rptr))
+              def rva_to_off(rva):
+                  for va, sz, rp in secs:
+                      if va <= rva < va + sz:
+                          return rp + (rva - va)
+                  return None
+              dlls = []
+              off = rva_to_off(imp_rva)
+              while off is not None:
+                  orig_first, ts, fwd, name_rva, first = struct.unpack_from("<IIIII", data, off)
+                  if not any((orig_first, ts, fwd, name_rva, first)):
+                      break
+                  noff = rva_to_off(name_rva)
+                  end = data.index(b"\0", noff)
+                  dlls.append(data[noff:end].decode("ascii", "replace"))
+                  off += 20
+              return sorted(dlls)
+
+          bad = []
+          for p in [r"target\release\zippix-desktop.exe", r"target\release\zippix.exe"]:
+              dlls = list_imports(p)
+              print(f"=== {p} ===")
+              for d in dlls:
+                  print(f"  {d}")
+                  low = d.lower()
+                  if low.startswith("vcruntime") or low.startswith("msvcp"):
+                      bad.append((p, d))
+          if bad:
+              print("ERROR: Found forbidden VC++ runtime DLL imports:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("OK: Zero VC++ runtime DLL imports.")
+          '@
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows test binaries
