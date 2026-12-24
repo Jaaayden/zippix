@@ -47,6 +47,40 @@ pub fn extract_normalized_exif(input: &[u8]) -> Option<Vec<u8>> {
     inspect_exif(input, true).1
 }
 
+/// Extract embedded EXIF IFD1 JPEG thumbnail bytes and effective orientation (1..=8).
+/// Safe to call on a truncated JPEG prefix (e.g., first 128 KiB).
+pub fn extract_embedded_jpeg_thumbnail(input: &[u8]) -> Option<(Vec<u8>, u16)> {
+    let mut cursor = Cursor::new(input);
+    let exif_data = Reader::new().read_from_container(&mut cursor).ok()?;
+    let offset = exif_data
+        .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)?
+        .value
+        .get_uint(0)? as usize;
+    let len = exif_data
+        .get_field(Tag::JPEGInterchangeFormatLength, In::THUMBNAIL)?
+        .value
+        .get_uint(0)? as usize;
+    if !(128..=256 * 1024).contains(&len) {
+        return None;
+    }
+    let end = offset.checked_add(len)?;
+    let slice = exif_data.buf().get(offset..end)?;
+    if !slice.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let orientation = exif_data
+        .get_field(Tag::Orientation, In::THUMBNAIL)
+        .and_then(|f| f.value.get_uint(0))
+        .or_else(|| {
+            exif_data
+                .get_field(Tag::Orientation, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+        })
+        .map(|v| v as u16)
+        .unwrap_or(1);
+    Some((slice.to_vec(), orientation))
+}
+
 /// Reset IFD0 Orientation tag (0x0112) in-place to 1 without changing any byte offsets.
 pub fn reset_tiff_orientation_to_normal(tiff: &mut [u8]) {
     if tiff.len() < 8 {

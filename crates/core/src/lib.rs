@@ -210,27 +210,37 @@ impl DecodedImage {
     }
 
     pub fn to_rgb_on_white(&self) -> Vec<u8> {
-        let mut rgb = Vec::with_capacity((self.width as usize) * (self.height as usize) * 3);
-        for p in self.rgba.as_chunks::<4>().0 {
-            let a = p[3] as u32;
-            if a == 255 {
-                rgb.push(p[0]);
-                rgb.push(p[1]);
-                rgb.push(p[2]);
-            } else if a == 0 {
-                rgb.extend_from_slice(&[255, 255, 255]);
-            } else {
-                let inv = 255 - a;
-                let r = (p[0] as u32 * a + 255 * inv + 127) / 255;
-                let g = (p[1] as u32 * a + 255 * inv + 127) / 255;
-                let b = (p[2] as u32 * a + 255 * inv + 127) / 255;
-                rgb.push(r.min(255) as u8);
-                rgb.push(g.min(255) as u8);
-                rgb.push(b.min(255) as u8);
-            }
-        }
-        rgb
+        rgba_to_rgb_on_white(&self.rgba, self.width, self.height)
     }
+}
+
+pub(crate) fn rgba_to_rgb_on_white(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for p in rgba.as_chunks::<4>().0 {
+        let a = p[3] as u32;
+        if a == 255 {
+            rgb.push(p[0]);
+            rgb.push(p[1]);
+            rgb.push(p[2]);
+        } else if a == 0 {
+            rgb.extend_from_slice(&[255, 255, 255]);
+        } else {
+            let inv = 255 - a;
+            let r = (p[0] as u32 * a + 255 * inv + 127) / 255;
+            let g = (p[1] as u32 * a + 255 * inv + 127) / 255;
+            let b = (p[2] as u32 * a + 255 * inv + 127) / 255;
+            rgb.push(r.min(255) as u8);
+            rgb.push(g.min(255) as u8);
+            rgb.push(b.min(255) as u8);
+        }
+    }
+    rgb
+}
+
+#[derive(Debug, Clone)]
+pub struct ThumbnailBytes {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -336,31 +346,76 @@ pub fn decode_and_resize(
     Ok((resized, fmt, ow, oh))
 }
 
-/// Decode + fast bilinear downscale into a tiny JPEG thumbnail (~1-3 KB).
-pub fn make_thumbnail_jpeg(
-    input: &[u8],
-    file_name_hint: Option<&str>,
+/// Fast bilinear downscale from a raw straight-alpha RGBA8 slice into a tiny baseline JPEG thumbnail.
+pub fn make_thumbnail_jpeg_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
     max_dim: u32,
 ) -> Result<Vec<u8>, ZippixError> {
     let dim = max_dim.clamp(32, 256);
+    if width <= dim && height <= dim {
+        return codecs::jpeg::encode_fast_thumbnail_rgba(rgba, width, height, 72);
+    }
     let resize_opts = ResizeOptions {
         width: Some(dim),
         height: Some(dim),
         keep_aspect_ratio: true,
         mode: ResizeMode::Contain,
     };
+    let thumb = resize::resize_rgba_fast(rgba, width, height, &resize_opts)?;
+    codecs::jpeg::encode_fast_thumbnail(&thumb, 72)
+}
+
+/// Fast bilinear downscale from an already-decoded RGBA8 image into a tiny baseline JPEG thumbnail.
+pub fn make_thumbnail_jpeg_from_decoded(
+    img: &DecodedImage,
+    max_dim: u32,
+) -> Result<Vec<u8>, ZippixError> {
+    make_thumbnail_jpeg_from_rgba(&img.rgba, img.width, img.height, max_dim)
+}
+
+/// Extract an embedded EXIF IFD1 JPEG thumbnail from a JPEG byte slice or truncated prefix
+/// (e.g., first 128 KiB), applying orientation if needed.
+pub fn make_thumbnail_jpeg_from_exif_prefix(prefix: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    let dim = max_dim.clamp(32, 256);
+    let (raw_thumb, orientation) = exif::extract_embedded_jpeg_thumbnail(prefix)?;
+    if orientation == 1 && raw_thumb.len() <= 32 * 1024 {
+        if let Some((w, h)) = codecs::jpeg::probe_dimensions(&raw_thumb) {
+            if w > 0 && h > 0 && w.max(h) <= (dim as usize) * 2 {
+                return Some(raw_thumb);
+            }
+        }
+    }
+    let decoded = codecs::jpeg::decode(&raw_thumb).ok()?;
+    let oriented = exif::apply_orientation(decoded, orientation);
+    make_thumbnail_jpeg_from_decoded(&oriented, dim).ok()
+}
+
+/// Decode + fast downscale into a tiny baseline JPEG thumbnail (~1-3 KB).
+/// For JPEGs, tries embedded EXIF thumbnail first, then reduced-IDCT scaled decode (`1/8`..`1/2`).
+pub fn make_thumbnail_jpeg(
+    input: &[u8],
+    file_name_hint: Option<&str>,
+    max_dim: u32,
+) -> Result<Vec<u8>, ZippixError> {
+    let dim = max_dim.clamp(32, 256);
     let format = detect_format(input, file_name_hint).ok_or(ZippixError::UnsupportedFormat)?;
+    if format == ImageFormat::Jpeg {
+        if let Some(thumb) = make_thumbnail_jpeg_from_exif_prefix(input, dim) {
+            return Ok(thumb);
+        }
+        let scaled = codecs::jpeg::decode_scaled_for_thumbnail(input, dim)?;
+        let orient = exif::read_orientation(input);
+        let oriented = exif::apply_orientation(scaled, orient);
+        return make_thumbnail_jpeg_from_decoded(&oriented, dim);
+    }
     let img = if format == ImageFormat::Svg {
         codecs::svg::render_to_rgba(input, Some(dim), Some(dim))?
     } else {
-        let (decoded, _) = decode_to_rgba(input, file_name_hint)?;
-        if decoded.width <= dim && decoded.height <= dim {
-            decoded
-        } else {
-            resize::resize_image_fast(&decoded, &resize_opts)?
-        }
+        decode_to_rgba(input, file_name_hint)?.0
     };
-    codecs::jpeg::encode(&img, 75)
+    make_thumbnail_jpeg_from_decoded(&img, dim)
 }
 
 /// Encode already-decoded RGBA8 image according to options (used by WASM HEIC bridge too).
@@ -404,12 +459,48 @@ pub fn compress_bytes(
     file_name_hint: Option<&str>,
     opts: &CompressOptions,
 ) -> Result<CompressOutcome, ZippixError> {
+    Ok(compress_bytes_inner(input, file_name_hint, opts, None)?.0)
+}
+
+/// Full compression & conversion pipeline that optionally piggybacks a lightweight UI thumbnail
+/// from the already-decoded pixels without re-reading or re-decoding the source file.
+pub fn compress_bytes_with_thumbnail(
+    input: &[u8],
+    file_name_hint: Option<&str>,
+    opts: &CompressOptions,
+    thumb_max_dim: Option<u32>,
+) -> Result<(CompressOutcome, Option<ThumbnailBytes>), ZippixError> {
+    compress_bytes_inner(input, file_name_hint, opts, thumb_max_dim)
+}
+
+fn compress_bytes_inner(
+    input: &[u8],
+    file_name_hint: Option<&str>,
+    opts: &CompressOptions,
+    thumb_max_dim: Option<u32>,
+) -> Result<(CompressOutcome, Option<ThumbnailBytes>), ZippixError> {
     let input_format =
         detect_format(input, file_name_hint).ok_or(ZippixError::UnsupportedFormat)?;
     let output_format = opts.target_format.resolve(input_format);
 
     // Special path: SVG -> SVG vector optimization
     if input_format == ImageFormat::Svg && output_format == ImageFormat::Svg {
+        let thumbnail = thumb_max_dim.and_then(|dim| {
+            if input.len() <= 64 * 1024 {
+                Some(ThumbnailBytes {
+                    bytes: input.to_vec(),
+                    mime: "image/svg+xml",
+                })
+            } else {
+                codecs::svg::render_to_rgba(input, Some(dim), Some(dim))
+                    .ok()
+                    .and_then(|img| make_thumbnail_jpeg_from_decoded(&img, dim).ok())
+                    .map(|bytes| ThumbnailBytes {
+                        bytes,
+                        mime: "image/jpeg",
+                    })
+            }
+        });
         let strength = match opts.mode {
             CompressionMode::Strength { value } => value.min(10),
             CompressionMode::TargetSize { .. } => 6,
@@ -429,42 +520,62 @@ pub fn compress_bytes(
                 });
             }
         }
-        return Ok(CompressOutcome {
-            bytes: out_bytes,
-            input_format,
-            output_format,
-            original_width: orig_w,
-            original_height: orig_h,
-            output_width: orig_w,
-            output_height: orig_h,
-            skipped_no_savings: skipped,
-            note: None,
-        });
+        return Ok((
+            CompressOutcome {
+                bytes: out_bytes,
+                input_format,
+                output_format,
+                original_width: orig_w,
+                original_height: orig_h,
+                output_width: orig_w,
+                output_height: orig_h,
+                skipped_no_savings: skipped,
+                note: None,
+            },
+            thumbnail,
+        ));
     }
 
     // Special path: GIF -> GIF preserving animation
     if input_format == ImageFormat::Gif && output_format == ImageFormat::Gif {
-        let outcome = codecs::gif::compress_animated(input, opts)?;
-        return Ok(outcome);
+        return codecs::gif::compress_animated_with_thumbnail(input, opts, thumb_max_dim);
     }
 
     // Special path: SVG -> Raster rendered at requested dimensions for crisp vector output
     if input_format == ImageFormat::Svg {
         let base = codecs::svg::render_to_rgba(input, opts.resize.width, opts.resize.height)?;
+        let thumbnail = thumb_max_dim.and_then(|dim| {
+            if input.len() <= 64 * 1024 {
+                Some(ThumbnailBytes {
+                    bytes: input.to_vec(),
+                    mime: "image/svg+xml",
+                })
+            } else {
+                make_thumbnail_jpeg_from_decoded(&base, dim)
+                    .ok()
+                    .map(|bytes| ThumbnailBytes {
+                        bytes,
+                        mime: "image/jpeg",
+                    })
+            }
+        });
         let orig_dims = codecs::svg::svg_dimensions(input).unwrap_or((base.width, base.height));
         let resized = resize::resize_image(&base, &opts.resize)?;
         let bytes = encode_for_mode(&resized, output_format, opts.mode, &EncodeMetadata::default())?;
-        return Ok(CompressOutcome {
-            bytes,
-            input_format,
-            output_format,
-            original_width: orig_dims.0,
-            original_height: orig_dims.1,
-            output_width: resized.width,
-            output_height: resized.height,
-            skipped_no_savings: false,
-            note: Some(format!("SVG rasterized to {}", output_format.display_name())),
-        });
+        return Ok((
+            CompressOutcome {
+                bytes,
+                input_format,
+                output_format,
+                original_width: orig_dims.0,
+                original_height: orig_dims.1,
+                output_width: resized.width,
+                output_height: resized.height,
+                skipped_no_savings: false,
+                note: Some(format!("SVG rasterized to {}", output_format.display_name())),
+            },
+            thumbnail,
+        ));
     }
 
     // Single-pass EXIF inspection for raster formats (skip GIF)
@@ -483,6 +594,14 @@ pub fn compress_bytes(
         && input_orientation == 1
         && !(opts.preserve_exif && !opts.preserve_icc);
     if can_use_png_fast_path {
+        let thumbnail = if thumb_max_dim.is_some() && input.len() <= 32 * 1024 {
+            Some(ThumbnailBytes {
+                bytes: input.to_vec(),
+                mime: "image/png",
+            })
+        } else {
+            None
+        };
         let (orig_w, orig_h) = codecs::png::dimensions(input)?;
         let optimized = codecs::png::optimize_lossless_with_meta(
             input,
@@ -490,22 +609,43 @@ pub fn compress_bytes(
             opts.preserve_icc,
         )?;
         let skipped = optimized.len() >= input.len();
-        return Ok(CompressOutcome {
-            bytes: if skipped { input.to_vec() } else { optimized },
-            input_format,
-            output_format,
-            original_width: orig_w,
-            original_height: orig_h,
-            output_width: orig_w,
-            output_height: orig_h,
-            skipped_no_savings: skipped,
-            note: None,
-        });
+        return Ok((
+            CompressOutcome {
+                bytes: if skipped { input.to_vec() } else { optimized },
+                input_format,
+                output_format,
+                original_width: orig_w,
+                original_height: orig_h,
+                output_width: orig_w,
+                output_height: orig_h,
+                skipped_no_savings: skipped,
+                note: None,
+            },
+            thumbnail,
+        ));
     }
 
     // Standard raster pipeline (reuses parsed EXIF orientation & zero-copy resize)
     let (decoded, decoded_icc) =
         decode_with_icc_for_format(input, input_format, Some(input_orientation))?;
+    let thumbnail = thumb_max_dim.and_then(|dim| {
+        if !matches!(input_format, ImageFormat::Heic | ImageFormat::Avif)
+            && input_orientation == 1
+            && input.len() <= 32 * 1024
+        {
+            Some(ThumbnailBytes {
+                bytes: input.to_vec(),
+                mime: input_format.mime_type(),
+            })
+        } else {
+            make_thumbnail_jpeg_from_decoded(&decoded, dim)
+                .ok()
+                .map(|bytes| ThumbnailBytes {
+                    bytes,
+                    mime: "image/jpeg",
+                })
+        }
+    });
     let orig_w = decoded.width;
     let orig_h = decoded.height;
     let resized = resize::resize_image_cow(&decoded, &opts.resize)?;
@@ -518,17 +658,20 @@ pub fn compress_bytes(
             && input_orientation == 1
             && (input.len() as u64) <= max_bytes
         {
-            return Ok(CompressOutcome {
-                bytes: input.to_vec(),
-                input_format,
-                output_format,
-                original_width: orig_w,
-                original_height: orig_h,
-                output_width: orig_w,
-                output_height: orig_h,
-                skipped_no_savings: true,
-                note: None,
-            });
+            return Ok((
+                CompressOutcome {
+                    bytes: input.to_vec(),
+                    input_format,
+                    output_format,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    output_width: orig_w,
+                    output_height: orig_h,
+                    skipped_no_savings: true,
+                    note: None,
+                },
+                thumbnail,
+            ));
         }
     }
 
@@ -566,17 +709,20 @@ pub fn compress_bytes(
         encoded
     };
 
-    Ok(CompressOutcome {
-        bytes: final_bytes,
-        input_format,
-        output_format,
-        original_width: orig_w,
-        original_height: orig_h,
-        output_width: resized.width,
-        output_height: resized.height,
-        skipped_no_savings,
-        note,
-    })
+    Ok((
+        CompressOutcome {
+            bytes: final_bytes,
+            input_format,
+            output_format,
+            original_width: orig_w,
+            original_height: orig_h,
+            output_width: resized.width,
+            output_height: resized.height,
+            skipped_no_savings,
+            note,
+        },
+        thumbnail,
+    ))
 }
 
 fn encode_for_mode(

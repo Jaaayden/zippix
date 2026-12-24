@@ -62,6 +62,24 @@ pub fn resize_image_fast(
     resize_with_filter_cow(img, opts, FilterType::Bilinear).map(Cow::into_owned)
 }
 
+/// Zero-copy fast bilinear resize from a raw straight-alpha RGBA8 slice.
+pub fn resize_rgba_fast(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    opts: &ResizeOptions,
+) -> Result<DecodedImage, ZippixError> {
+    let (dst_w, dst_h) = compute_target_dimensions(src_w, src_h, opts);
+    if !opts.is_active() || (dst_w == src_w && dst_h == src_h) {
+        return Ok(DecodedImage {
+            width: src_w,
+            height: src_h,
+            rgba: rgba.to_vec(),
+        });
+    }
+    resize_slice_with_filter(rgba, src_w, src_h, dst_w, dst_h, opts, FilterType::Bilinear)
+}
+
 fn resize_with_filter_cow<'a>(
     img: &'a DecodedImage,
     opts: &ResizeOptions,
@@ -77,7 +95,19 @@ fn resize_with_filter_cow<'a>(
         return Ok(Cow::Borrowed(img));
     }
 
-    let src_image = ImageRef::new(src_w, src_h, &img.rgba, PixelType::U8x4)
+    resize_slice_with_filter(&img.rgba, src_w, src_h, dst_w, dst_h, opts, filter).map(Cow::Owned)
+}
+
+fn resize_slice_with_filter(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    opts: &ResizeOptions,
+    filter: FilterType,
+) -> Result<DecodedImage, ZippixError> {
+    let src_image = ImageRef::new(src_w, src_h, rgba, PixelType::U8x4)
         .map_err(|e| ZippixError::Resize(e.to_string()))?;
     let mut dst_image = Image::new(dst_w, dst_h, PixelType::U8x4);
 
@@ -114,9 +144,9 @@ fn resize_with_filter_cow<'a>(
         .resize(&src_image, &mut dst_image, Some(&fir_opts))
         .map_err(|e| ZippixError::Resize(e.to_string()))?;
 
-    Ok(Cow::Owned(DecodedImage {
+    Ok(DecodedImage {
         width: dst_w,
         height: dst_h,
         rgba: dst_image.into_vec(),
-    }))
+    })
 }

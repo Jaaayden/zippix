@@ -1,5 +1,6 @@
 mod commands;
 mod io;
+mod thumb;
 
 use std::path::Path;
 
@@ -28,6 +29,12 @@ pub fn run() {
             Ok(())
         })
         .manage(state)
+        .register_asynchronous_uri_scheme_protocol("zippixthumb", |ctx, request, responder| {
+            ctx.app_handle()
+                .state::<commands::AppState>()
+                .thumbs
+                .handle_protocol_request(request, responder);
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_capabilities,
             commands::load_settings,
@@ -37,7 +44,6 @@ pub fn run() {
             commands::cancel_batch,
             commands::clear_session_backups,
             commands::reveal_in_folder,
-            commands::read_thumbnail,
             commands::read_preview_data,
             commands::take_pending_open_paths,
         ])

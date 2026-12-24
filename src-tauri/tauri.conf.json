@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'none'"
+      "csp": "default-src 'self'; img-src 'self' blob: data: zippixthumb: http://zippixthumb.localhost https://zippixthumb.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'none'"
     }
   },
   "bundle": {

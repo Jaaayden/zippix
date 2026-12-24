@@ -1,5 +1,5 @@
 import { getVersion } from '@tauri-apps/api/app';
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -26,6 +26,11 @@ export interface ScannedFile {
   relativePath: string | null;
   size: number;
   format: ImageFormat;
+  thumbKey: string;
+}
+
+export function getDesktopThumbnailUrl(thumbKey: string): string {
+  return convertFileSrc(thumbKey, 'zippixthumb');
 }
 
 export type DesktopBatchEvent =
@@ -171,14 +176,6 @@ export async function clearDesktopSessionBackups(): Promise<void> {
 
 export async function revealInFolder(path: string): Promise<void> {
   await invoke('reveal_in_folder', { path });
-}
-
-export async function readDesktopThumbnail(path: string): Promise<string | null> {
-  try {
-    return await invoke<string | null>('read_thumbnail', { path, maxSize: 96 });
-  } catch {
-    return null;
-  }
 }
 
 export async function readDesktopPreview(

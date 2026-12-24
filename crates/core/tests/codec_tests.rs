@@ -762,3 +762,250 @@ fn resize_cow_borrows_when_no_resize_needed() {
     let cow2 = zippix_core::resize::resize_image_cow(&img, &same).unwrap();
     assert!(matches!(cow2, std::borrow::Cow::Borrowed(_)));
 }
+
+#[test]
+fn compress_bytes_with_thumbnail_piggybacks_on_decoded_images() {
+    // 1. Oriented JPEG (Orientation=6, 120x80) returns upright JPEG thumbnail (<= 96px, height > width)
+    let img = make_gradient_rgba(120, 80, false);
+    let exif_raw = make_test_tiff_exif(6, "ZippixCam");
+    let src_jpg = zippix_core::codecs::jpeg::encode_with_meta(
+        &img,
+        92,
+        &zippix_core::EncodeMetadata {
+            exif: Some(exif_raw),
+            icc_profile: None,
+        },
+    )
+    .unwrap();
+    let (jpg_out, jpg_thumb) = zippix_core::compress_bytes_with_thumbnail(
+        &src_jpg,
+        Some("rot.jpg"),
+        &CompressOptions {
+            mode: CompressionMode::Strength { value: 2 },
+            ..Default::default()
+        },
+        Some(96),
+    )
+    .unwrap();
+    assert_eq!((jpg_out.output_width, jpg_out.output_height), (80, 120));
+    let thumb = jpg_thumb.expect("oriented JPEG should produce thumbnail");
+    assert_eq!(thumb.mime, "image/jpeg");
+    let (decoded_thumb, _) = zippix_core::decode_to_rgba(&thumb.bytes, Some("t.jpg")).unwrap();
+    assert!(decoded_thumb.width <= 96 && decoded_thumb.height <= 96);
+    assert!(
+        decoded_thumb.height > decoded_thumb.width,
+        "thumbnail must be upright: {}x{}",
+        decoded_thumb.width,
+        decoded_thumb.height
+    );
+
+    // 2. Animated GIF returns thumbnail without breaking frame count; None when thumb_max_dim = None
+    let gif_bytes = make_animated_gif(64, 64);
+    let (gif_out, gif_thumb) = zippix_core::compress_bytes_with_thumbnail(
+        &gif_bytes,
+        Some("anim.gif"),
+        &CompressOptions {
+            mode: CompressionMode::Strength { value: 5 },
+            ..Default::default()
+        },
+        Some(96),
+    )
+    .unwrap();
+    assert!(gif_thumb.is_some());
+    let mut dec = gif::Decoder::new(Cursor::new(&gif_out.bytes)).unwrap();
+    let mut count = 0;
+    while dec.read_next_frame().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 3);
+
+    let (_, no_thumb) = zippix_core::compress_bytes_with_thumbnail(
+        &gif_bytes,
+        Some("anim.gif"),
+        &CompressOptions {
+            mode: CompressionMode::Strength { value: 5 },
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(no_thumb.is_none());
+
+    // 3. Large PNG (> 32 KiB) at strength 0 fast-path returns None; strength 2 returns JPEG thumbnail <= 96px
+    let mut noisy = DecodedImage {
+        width: 240,
+        height: 180,
+        rgba: Vec::with_capacity(240 * 180 * 4),
+    };
+    let mut seed: u32 = 0x51a7_beef;
+    for _ in 0..(noisy.width * noisy.height) {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let r = (seed >> 24) as u8;
+        let g = (seed >> 16) as u8;
+        let b = (seed >> 8) as u8;
+        noisy.rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    let big_png = encode_raw_png(&noisy);
+    assert!(big_png.len() > 32 * 1024);
+
+    let (_, s0_thumb) = zippix_core::compress_bytes_with_thumbnail(
+        &big_png,
+        Some("big.png"),
+        &CompressOptions {
+            mode: CompressionMode::Strength { value: 0 },
+            ..Default::default()
+        },
+        Some(96),
+    )
+    .unwrap();
+    assert!(s0_thumb.is_none(), "PNG strength 0 fast path > 32 KiB should skip decoding for thumb");
+
+    let (_, s2_thumb) = zippix_core::compress_bytes_with_thumbnail(
+        &big_png,
+        Some("big.png"),
+        &CompressOptions {
+            mode: CompressionMode::Strength { value: 2 },
+            ..Default::default()
+        },
+        Some(96),
+    )
+    .unwrap();
+    let s2_tb = s2_thumb.expect("PNG strength 2 should piggyback JPEG thumbnail");
+    assert_eq!(s2_tb.mime, "image/jpeg");
+    let (s2_dec, _) = zippix_core::decode_to_rgba(&s2_tb.bytes, Some("t.jpg")).unwrap();
+    assert!(s2_dec.width <= 96 && s2_dec.height <= 96);
+
+    // 4. TargetSize fast-skip still returns thumbnail when requested
+    let (skip_out, skip_thumb) = zippix_core::compress_bytes_with_thumbnail(
+        &big_png,
+        Some("big.png"),
+        &CompressOptions {
+            mode: CompressionMode::TargetSize {
+                max_bytes: (big_png.len() as u64) + 1024,
+            },
+            ..Default::default()
+        },
+        Some(96),
+    )
+    .unwrap();
+    assert!(skip_out.skipped_no_savings);
+    assert!(skip_thumb.is_some());
+}
+
+fn make_tiff_with_embedded_jpeg_thumb(orientation: u16, thumb_jpeg: &[u8]) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+
+    // IFD0: 1 entry (Orientation 0x0112) + next IFD offset (IFD1)
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    let ifd1_off = (8 + 2 + 12 + 4) as u32;
+    tiff.extend_from_slice(&ifd1_off.to_le_bytes());
+
+    // IFD1: 2 entries (JPEGInterchangeFormat=0x0201, Length=0x0202)
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    let thumb_data_off = ifd1_off + 2 + 2 * 12 + 4;
+    tiff.extend_from_slice(&0x0201u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&thumb_data_off.to_le_bytes());
+    tiff.extend_from_slice(&0x0202u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&(thumb_jpeg.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    tiff.extend_from_slice(thumb_jpeg);
+    tiff
+}
+
+#[test]
+fn jpeg_embedded_exif_thumbnail_extracted_from_prefix_and_oriented() {
+    let solid = |w: u32, h: u32, r: u8, g: u8, b: u8| {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        DecodedImage { width: w, height: h, rgba }
+    };
+
+    let main_blue = solid(1024, 768, 10, 40, 230);
+    let thumb_red = solid(64, 48, 230, 20, 20);
+    let embedded_jpg = zippix_core::codecs::jpeg::encode(&thumb_red, 80).unwrap();
+
+    // 1. Orientation = 6 on truncated prefix (first 16 KiB)
+    let jpg_rot = zippix_core::codecs::jpeg::encode_with_meta(
+        &main_blue,
+        90,
+        &zippix_core::EncodeMetadata {
+            exif: Some(make_tiff_with_embedded_jpeg_thumb(6, &embedded_jpg)),
+            icc_profile: None,
+        },
+    )
+    .unwrap();
+    let prefix_len = jpg_rot.len().min(16 * 1024);
+    let extracted_rot =
+        zippix_core::make_thumbnail_jpeg_from_exif_prefix(&jpg_rot[..prefix_len], 96)
+            .expect("should extract embedded thumbnail from prefix");
+    let (dec_rot, _) = zippix_core::decode_to_rgba(&extracted_rot, Some("t.jpg")).unwrap();
+    assert!(
+        dec_rot.height > dec_rot.width,
+        "expected upright thumb, got {}x{}",
+        dec_rot.width,
+        dec_rot.height
+    );
+    let center = ((dec_rot.height / 2) * dec_rot.width + (dec_rot.width / 2)) as usize * 4;
+    assert!(
+        dec_rot.rgba[center] > 180 && dec_rot.rgba[center + 2] < 80,
+        "expected red embedded thumb, got {:?}",
+        &dec_rot.rgba[center..center + 4]
+    );
+
+    // 2. Orientation = 1 fast passthrough returns the raw embedded bytes untouched
+    let jpg_normal = zippix_core::codecs::jpeg::encode_with_meta(
+        &main_blue,
+        90,
+        &zippix_core::EncodeMetadata {
+            exif: Some(make_tiff_with_embedded_jpeg_thumb(1, &embedded_jpg)),
+            icc_profile: None,
+        },
+    )
+    .unwrap();
+    let prefix_norm = jpg_normal.len().min(16 * 1024);
+    let extracted_norm =
+        zippix_core::make_thumbnail_jpeg_from_exif_prefix(&jpg_normal[..prefix_norm], 96)
+            .expect("should pass through normal embedded thumbnail");
+    assert_eq!(extracted_norm, embedded_jpg);
+}
+
+#[test]
+fn jpeg_scaled_thumbnail_decode_uses_reduced_idct() {
+    let img = make_gradient_rgba(1600, 1200, false);
+    let jpg = zippix_core::codecs::jpeg::encode_with_meta(
+        &img,
+        85,
+        &zippix_core::EncodeMetadata {
+            exif: Some(make_test_tiff_exif(6, "ScaleCam")),
+            icc_profile: None,
+        },
+    )
+    .unwrap();
+
+    let scaled = zippix_core::codecs::jpeg::decode_scaled_for_thumbnail(&jpg, 96).unwrap();
+    assert_eq!((scaled.width, scaled.height), (200, 150));
+
+    let thumb = zippix_core::make_thumbnail_jpeg(&jpg, Some("big.jpg"), 96).unwrap();
+    let (dec, _) = zippix_core::decode_to_rgba(&thumb, Some("t.jpg")).unwrap();
+    assert!(dec.width <= 96 && dec.height <= 96);
+    assert!(
+        dec.height > dec.width,
+        "expected upright scaled thumbnail, got {}x{}",
+        dec.width,
+        dec.height
+    );
+}

@@ -17,6 +17,11 @@ export interface ScannedFile {
   relativePath: string | null;
   size: number;
   format: ImageFormat;
+  thumbKey: string;
+}
+
+export function getDesktopThumbnailUrl(_thumbKey: string): string {
+  return '';
 }
 
 export type DesktopBatchEvent =
@@ -113,10 +118,6 @@ export async function cancelDesktopBatch(_batchId: string): Promise<void> {}
 export async function clearDesktopSessionBackups(): Promise<void> {}
 
 export async function revealInFolder(_path: string): Promise<void> {}
-
-export async function readDesktopThumbnail(_path: string): Promise<string | null> {
-  return null;
-}
 
 export async function readDesktopPreview(
   _originalPath: string,

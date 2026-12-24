@@ -472,7 +472,6 @@ export default function App() {
           onRecompress={batch.handleRecompressOne}
           onRetryFailed={batch.handleRetryFailed}
           onRemove={batch.handleRemoveTask}
-          onVisibleTasksChange={batch.ensureThumbnailsVisible}
         />
 
         <ActionBar

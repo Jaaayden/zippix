@@ -14,11 +14,12 @@ use tauri::{AppHandle, Manager, State};
 use tempfile::TempDir;
 use walkdir::{DirEntry, WalkDir};
 use zippix_core::{
-    compress_bytes, detect_format, make_thumbnail_jpeg, platform_capabilities, CompressOptions,
+    compress_bytes_with_thumbnail, detect_format, platform_capabilities, CompressOptions,
     DecodedImage, ImageFormat, ResizeMode, ResizeOptions,
 };
 
 use crate::io::{make_unique_path, resolve_output_path, write_atomic};
+use crate::thumb::{CachedThumbnail, ThumbStore, THUMBNAIL_MAX_DIM};
 
 pub struct AppState {
     pub active_batches: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -26,6 +27,7 @@ pub struct AppState {
     pub backups: Mutex<HashMap<PathBuf, PathBuf>>,
     pub pending_open_paths: Mutex<Vec<String>>,
     pub frontend_ready: AtomicBool,
+    pub thumbs: ThumbStore,
 }
 
 impl AppState {
@@ -36,6 +38,7 @@ impl AppState {
             backups: Mutex::new(HashMap::new()),
             pending_open_paths: Mutex::new(Vec::new()),
             frontend_ready: AtomicBool::new(false),
+            thumbs: ThumbStore::new(),
         }
     }
 
@@ -98,6 +101,7 @@ impl AppState {
         if let Ok(mut d) = self.backup_dir.lock() {
             d.take();
         }
+        self.thumbs.clear();
     }
 }
 
@@ -230,6 +234,7 @@ pub struct ScannedFile {
     pub relative_path: Option<String>,
     pub size: u64,
     pub format: ImageFormat,
+    pub thumb_key: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -378,6 +383,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
                     relative_path: None,
                     size,
                     format,
+                    thumb_key: String::new(),
                 });
             }
         } else if root.is_dir() {
@@ -423,6 +429,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
                     relative_path: rel,
                     size,
                     format,
+                    thumb_key: String::new(),
                 });
             }
         }
@@ -432,10 +439,24 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
 }
 
 #[tauri::command]
-pub async fn scan_paths(paths: Vec<String>) -> Result<Vec<ScannedFile>, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_paths_sync(paths))
+pub async fn scan_paths(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<ScannedFile>, String> {
+    let mut files = tauri::async_runtime::spawn_blocking(move || scan_paths_sync(paths))
         .await
-        .map_err(|e| format!("Directory scan task failed: {e}"))
+        .map_err(|e| format!("Directory scan task failed: {e}"))?;
+
+    let mut registered_ids = Vec::with_capacity(files.len());
+    for f in &mut files {
+        let id = state.thumbs.register_path(Path::new(&f.path));
+        f.thumb_key = id.to_string();
+        registered_ids.push(id);
+    }
+
+    state.thumbs.prewarm_ids(registered_ids);
+
+    Ok(files)
 }
 
 #[tauri::command]
@@ -501,6 +522,7 @@ pub async fn compress_batch(
         .map_err(|e| format!("Failed to initialize thread pool: {e}"))?;
 
     let durable_write = output_config.mode == "overwrite";
+    let thumbs = state.thumbs.clone();
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
         let next_idx = AtomicUsize::new(0);
         let worker_count = num_threads.min(prepared_sources.len().max(1));
@@ -539,9 +561,21 @@ pub async fn compress_batch(
                     continue;
                 }
 
-                match compress_bytes(&data, Some(&task.name), &options) {
-                    Ok(outcome) => {
-                        let orig_path = Path::new(&task.path);
+                let orig_path = Path::new(&task.path);
+                let thumb_id = thumbs.lookup_id(orig_path);
+                let need_thumb = thumb_id.is_some_and(|id| !thumbs.has_cached(id));
+                let thumb_dim = need_thumb.then_some(THUMBNAIL_MAX_DIM);
+                match compress_bytes_with_thumbnail(&data, Some(&task.name), &options, thumb_dim) {
+                    Ok((outcome, thumb)) => {
+                        if let (Some(id), Some(tb)) = (thumb_id, thumb) {
+                            thumbs.put_cached(
+                                id,
+                                Some(CachedThumbnail {
+                                    bytes: tb.bytes,
+                                    mime: tb.mime,
+                                }),
+                            );
+                        }
                         let custom_dir_path = output_config.custom_dir.as_deref().map(Path::new);
                         let mut out_path = resolve_output_path(
                             orig_path,
@@ -688,43 +722,6 @@ fn encode_preview_image(img: &DecodedImage) -> Result<String, String> {
     let png = zippix_core::codecs::png::encode_rgba_fast_png(img)
         .map_err(|e| format!("Failed to encode lossless preview: {e}"))?;
     Ok(encode_data_url(&png, "image/png"))
-}
-
-const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB cap for list thumbnails
-
-fn make_thumbnail_data_url(path: &Path, max_dim: u32) -> Result<Option<String>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Failed to read thumbnail info: {e}"))?;
-    if meta.len() > MAX_THUMBNAIL_SOURCE_BYTES {
-        return Ok(None);
-    }
-
-    let raw = fs::read(path).map_err(|e| format!("Failed to read thumbnail: {e}"))?;
-    let name = path.file_name().and_then(|s| s.to_str());
-    let fmt = detect_format(&raw, name).unwrap_or(ImageFormat::Png);
-
-    if fmt == ImageFormat::Svg && raw.len() <= 64 * 1024 {
-        return Ok(Some(encode_data_url(&raw, "image/svg+xml")));
-    }
-    if !matches!(fmt, ImageFormat::Heic | ImageFormat::Avif) && raw.len() <= 32 * 1024 {
-        return Ok(Some(encode_data_url(&raw, fmt.mime_type())));
-    }
-
-    let thumb_jpg = make_thumbnail_jpeg(&raw, name, max_dim)
-        .map_err(|e| format!("Failed to generate thumbnail: {e}"))?;
-    Ok(Some(encode_data_url(&thumb_jpg, "image/jpeg")))
-}
-
-#[tauri::command]
-pub async fn read_thumbnail(path: String, max_size: u32) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let p = Path::new(&path);
-        if !p.exists() {
-            return Ok(None);
-        }
-        make_thumbnail_data_url(p, max_size.clamp(48, 160))
-    })
-    .await
-    .map_err(|e| format!("Thumbnail task failed: {e}"))?
 }
 
 #[tauri::command]

@@ -230,7 +230,30 @@ pub fn encode_single_frame(img: &DecodedImage, strength: u8) -> Result<Vec<u8>, 
 }
 
 pub fn compress_animated(input: &[u8], opts: &CompressOptions) -> Result<CompressOutcome, ZippixError> {
+    Ok(compress_animated_with_thumbnail(input, opts, None)?.0)
+}
+
+pub(crate) fn compress_animated_with_thumbnail(
+    input: &[u8],
+    opts: &CompressOptions,
+    thumb_max_dim: Option<u32>,
+) -> Result<(CompressOutcome, Option<crate::ThumbnailBytes>), ZippixError> {
     let (orig_w, orig_h, frames, repeat) = decode_all_frames(input)?;
+    let thumbnail = thumb_max_dim.and_then(|dim| {
+        if input.len() <= 32 * 1024 {
+            Some(crate::ThumbnailBytes {
+                bytes: input.to_vec(),
+                mime: "image/gif",
+            })
+        } else {
+            crate::make_thumbnail_jpeg_from_rgba(&frames[0].rgba, orig_w, orig_h, dim)
+                .ok()
+                .map(|bytes| crate::ThumbnailBytes {
+                    bytes,
+                    mime: "image/jpeg",
+                })
+        }
+    });
     let strength = match opts.mode {
         CompressionMode::Strength { value } => value.min(10),
         CompressionMode::TargetSize { .. } => 5,
@@ -291,15 +314,18 @@ pub fn compress_animated(input: &[u8], opts: &CompressOptions) -> Result<Compres
         }
     }
 
-    Ok(CompressOutcome {
-        bytes: final_bytes,
-        input_format: ImageFormat::Gif,
-        output_format: ImageFormat::Gif,
-        original_width: orig_w,
-        original_height: orig_h,
-        output_width: out_w,
-        output_height: out_h,
-        skipped_no_savings: skipped,
-        note: None,
-    })
+    Ok((
+        CompressOutcome {
+            bytes: final_bytes,
+            input_format: ImageFormat::Gif,
+            output_format: ImageFormat::Gif,
+            original_width: orig_w,
+            original_height: orig_h,
+            output_width: out_w,
+            output_height: out_h,
+            skipped_no_savings: skipped,
+            note: None,
+        },
+        thumbnail,
+    ))
 }

@@ -14,7 +14,7 @@ import { TASK_ROW_HEIGHT, TaskRow } from './TaskRow';
 
 const ROW_GAP = 6;
 const ROW_STRIDE = TASK_ROW_HEIGHT + ROW_GAP;
-const OVERSCAN = 8;
+const OVERSCAN = 14;
 
 interface TaskCounts {
   total: number;
@@ -45,7 +45,6 @@ interface TaskListProps {
   onRecompress: (task: ImageTask) => void;
   onRetryFailed: () => void;
   onRemove: (id: string) => void;
-  onVisibleTasksChange: (visible: ImageTask[]) => void;
 }
 
 export function TaskList({
@@ -65,7 +64,6 @@ export function TaskList({
   onRecompress,
   onRetryFailed,
   onRemove,
-  onVisibleTasksChange,
 }: TaskListProps) {
   const { dict } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -93,23 +91,15 @@ export function TaskList({
 
   const totalHeight = Math.max(0, filteredTasks.length * ROW_STRIDE - ROW_GAP);
 
-  const { startIndex, endIndex, visibleSlice } = useMemo(() => {
+  const { startIndex, visibleSlice } = useMemo(() => {
     const start = Math.max(0, Math.floor(scrollTop / ROW_STRIDE) - OVERSCAN);
     const visibleCount = Math.ceil(viewportHeight / ROW_STRIDE) + OVERSCAN * 2;
     const end = Math.min(filteredTasks.length, start + visibleCount);
     return {
       startIndex: start,
-      endIndex: end,
       visibleSlice: filteredTasks.slice(start, end),
     };
   }, [filteredTasks, scrollTop, viewportHeight]);
-
-  // Trigger lazy thumbnail loading for currently visible desktop tasks
-  useEffect(() => {
-    if (isDesktop && visibleSlice.length > 0) {
-      onVisibleTasksChange(visibleSlice);
-    }
-  }, [isDesktop, startIndex, endIndex, visibleSlice, onVisibleTasksChange]);
 
   const filterItems: Array<{
     key: TaskFilter;

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelDesktopBatch,
   clearDesktopSessionBackups,
+  getDesktopThumbnailUrl,
   listenDesktopDragDrop,
   listenDesktopOpenPaths,
-  readDesktopThumbnail,
   scanDesktopPaths,
   startDesktopBatch,
   takeDesktopPendingOpenPaths,
@@ -62,13 +62,6 @@ export function useTaskBatch({
   const sessionGenRef = useRef(0);
   const pendingUpdatesRef = useRef<Map<string, Partial<ImageTask>>>(new Map());
   const flushTimerRef = useRef<number | null>(null);
-  const pendingThumbsRef = useRef<Map<string, string>>(new Map());
-  const thumbTimerRef = useRef<number | null>(null);
-
-  // On-demand visible-window desktop thumbnail queue
-  const requestedThumbIdsRef = useRef<Set<string>>(new Set());
-  const thumbQueueRef = useRef<Array<{ id: string; path: string }>>([]);
-  const activeThumbWorkersRef = useRef(0);
 
   useEffect(() => {
     isRunningRef.current = isRunning;
@@ -107,88 +100,11 @@ export function useTaskBatch({
     [flushPendingUpdates]
   );
 
-  const flushPendingThumbs = useCallback(() => {
-    if (thumbTimerRef.current !== null) {
-      window.clearTimeout(thumbTimerRef.current);
-      thumbTimerRef.current = null;
-    }
-    if (pendingThumbsRef.current.size === 0) return;
-    const batch = new Map(pendingThumbsRef.current);
-    pendingThumbsRef.current.clear();
-    setTasks((prev) =>
-      prev.map((t) => {
-        const url = batch.get(t.id);
-        return url ? { ...t, thumbnailUrl: url } : t;
-      })
-    );
-  }, []);
-
-  const queueThumbnailUpdate = useCallback(
-    (id: string, url: string) => {
-      pendingThumbsRef.current.set(id, url);
-      if (thumbTimerRef.current === null) {
-        thumbTimerRef.current = window.setTimeout(flushPendingThumbs, 100);
-      }
-    },
-    [flushPendingThumbs]
-  );
-
   useEffect(() => {
     return () => {
       if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
-      if (thumbTimerRef.current !== null) window.clearTimeout(thumbTimerRef.current);
     };
   }, []);
-
-  const pumpThumbQueue = useCallback(() => {
-    if (!isDesktop) return;
-    const maxConcurrency = 2;
-    while (
-      activeThumbWorkersRef.current < maxConcurrency &&
-      thumbQueueRef.current.length > 0
-    ) {
-      const gen = sessionGenRef.current;
-      activeThumbWorkersRef.current += 1;
-      const runWorker = async () => {
-        try {
-          while (thumbQueueRef.current.length > 0) {
-            if (sessionGenRef.current !== gen) return;
-            const item = thumbQueueRef.current.shift();
-            if (!item) break;
-            const url = await readDesktopThumbnail(item.path);
-            if (sessionGenRef.current !== gen) return;
-            if (url) queueThumbnailUpdate(item.id, url);
-          }
-        } finally {
-          activeThumbWorkersRef.current -= 1;
-          if (sessionGenRef.current === gen && thumbQueueRef.current.length > 0) {
-            pumpThumbQueue();
-          } else if (sessionGenRef.current === gen) {
-            flushPendingThumbs();
-          }
-        }
-      };
-      void runWorker();
-    }
-  }, [isDesktop, queueThumbnailUpdate, flushPendingThumbs]);
-
-  const ensureThumbnailsVisible = useCallback(
-    (visibleTasks: ImageTask[]) => {
-      if (!isDesktop || visibleTasks.length === 0) return;
-      let added = false;
-      for (const t of visibleTasks) {
-        if (!t.sourcePath || t.thumbnailUrl) continue;
-        if (requestedThumbIdsRef.current.has(t.id)) continue;
-        requestedThumbIdsRef.current.add(t.id);
-        thumbQueueRef.current.push({ id: t.id, path: t.sourcePath });
-        added = true;
-      }
-      if (added) {
-        pumpThumbQueue();
-      }
-    },
-    [isDesktop, pumpThumbQueue]
-  );
 
   const runSingleChunk = useCallback(
     async (targetTasks: ImageTask[], gen: number) => {
@@ -364,6 +280,7 @@ export function useTaskBatch({
 
       isQueueDrainingRef.current = true;
       stopRequestedRef.current = false;
+      isRunningRef.current = true;
       setIsRunning(true);
       const gen = sessionGenRef.current;
 
@@ -381,6 +298,7 @@ export function useTaskBatch({
         activeBatchIdRef.current = null;
         if (sessionGenRef.current === gen) {
           stopRequestedRef.current = false;
+          isRunningRef.current = false;
           setIsRunning(false);
         }
       }
@@ -431,6 +349,7 @@ export function useTaskBatch({
         originalSize: f.size,
         inputFormat: f.format,
         status: 'pending',
+        thumbnailUrl: getDesktopThumbnailUrl(f.thumbKey),
       });
     }
 
@@ -604,16 +523,9 @@ export function useTaskBatch({
     stopRequestedRef.current = false;
     isQueueDrainingRef.current = false;
     pendingUpdatesRef.current.clear();
-    pendingThumbsRef.current.clear();
-    requestedThumbIdsRef.current.clear();
-    thumbQueueRef.current = [];
     if (flushTimerRef.current !== null) {
       window.clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
-    }
-    if (thumbTimerRef.current !== null) {
-      window.clearTimeout(thumbTimerRef.current);
-      thumbTimerRef.current = null;
     }
     if (isRunningRef.current || activeBatchIdRef.current) {
       const id = activeBatchIdRef.current;
@@ -648,7 +560,6 @@ export function useTaskBatch({
 
     const removedIds = new Set(removed.map((t) => t.id));
     for (const t of removed) {
-      requestedThumbIdsRef.current.delete(t.id);
       if (!isDesktop && t.thumbnailUrl?.startsWith('blob:')) {
         URL.revokeObjectURL(t.thumbnailUrl);
       }
@@ -687,7 +598,6 @@ export function useTaskBatch({
   );
 
   const handleRemoveTask = useCallback((id: string) => {
-    requestedThumbIdsRef.current.delete(id);
     queuedTasksRef.current = queuedTasksRef.current.filter((t) => t.id !== id);
     setTasks((prev) => {
       const target = prev.find((t) => t.id === id);
@@ -755,7 +665,6 @@ export function useTaskBatch({
     isRunningRef,
     addDesktopPaths,
     addWebFiles,
-    ensureThumbnailsVisible,
     handleWebDragOver,
     handleWebDragLeave,
     handleWebDrop,

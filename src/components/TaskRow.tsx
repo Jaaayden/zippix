@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -44,6 +44,11 @@ export const TaskRow = React.memo(function TaskRow({
   onRemove,
 }: TaskRowProps) {
   const { dict } = useI18n();
+  const [thumbFailed, setThumbFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [task.thumbnailUrl]);
   const ratio =
     task.outputSize != null
       ? formatRatio(task.originalSize, task.outputSize)
@@ -68,10 +73,11 @@ export const TaskRow = React.memo(function TaskRow({
         className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border checkerboard"
         style={{ borderColor: 'var(--border-color)' }}
       >
-        {task.thumbnailUrl ? (
+        {task.thumbnailUrl && !thumbFailed ? (
           <img
             src={task.thumbnailUrl}
             alt=""
+            onError={() => setThumbFailed(true)}
             className="h-full w-full object-cover"
             draggable={false}
           />
