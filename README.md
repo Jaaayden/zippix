@@ -116,7 +116,7 @@ Running all 5 same-format files above (`7.04 MB` total) as a single parallel bat
 
 ### Setup with an AI Agent (Recommended)
 
-Paste this prompt into your AI agent (Antigravity, Codex, Claude Code, Cursor, etc.):
+Paste this prompt into your AI agent (Antigravity, Codex, Cursor, etc.):
 
 ```text
 Please read https://raw.githubusercontent.com/Jaaayden/zippix/main/docs/agent-setup.md and help me install and verify Zippix.

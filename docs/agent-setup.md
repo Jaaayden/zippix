@@ -1,6 +1,6 @@
 # Zippix Installation Guide for AI Agents
 
-This playbook guides an AI agent (Antigravity, Codex, Claude Code, Cursor, etc.) through installing and verifying [Zippix](https://github.com/Jaaayden/zippix) cleanly in one pass.
+This playbook guides an AI agent (Antigravity, Codex, Cursor, etc.) through installing and verifying [Zippix](https://github.com/Jaaayden/zippix) cleanly in one pass.
 
 ## Agent Rules
 

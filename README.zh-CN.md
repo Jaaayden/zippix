@@ -116,7 +116,7 @@
 
 ### 使用 AI Agent 安装（推荐）
 
-将下面一句话发给你的 AI Agent（Antigravity、Codex、Claude Code、Cursor 等）：
+将下面一句话发给你的 AI Agent（Antigravity、Codex、Cursor 等）：
 
 ```text
 请阅读 https://raw.githubusercontent.com/Jaaayden/zippix/main/docs/agent-setup.md 并帮我安装和验证 Zippix。
