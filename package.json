@@ -1,6 +1,6 @@
 {
   "name": "zippix",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Zippix (疾压) — Fast, lightweight, open-source cross-platform & browser-local batch image compressor and converter",
