@@ -36,19 +36,19 @@
 
 ---
 
-## 实测安装包体积（`v0.2.0`）
+## 实测安装包体积（`v0.2.1`）
 
 | 平台 | 安装包 / 产物 | 实测大小 |
 | :--- | :--- | ---: |
-| **Windows (x64)** | `Zippix_0.2.0_x64-setup.exe`（NSIS） | **6.9 MB**（`6,910,473 B`） |
-| **macOS (Apple Silicon)** | `Zippix_0.2.0_aarch64.dmg` | **8.4 MB**（`8,365,812 B`） |
-| **Linux (x64)** | `Zippix_0.2.0_amd64.deb` | **9.2 MB**（`9,186,030 B`） |
-| **Linux (x64)** | `Zippix-0.2.0-1.x86_64.rpm` | **9.2 MB**（`9,192,120 B`） |
-| **Windows (x64)** | `Zippix_0.2.0_x64_en-US.msi` | **9.6 MB**（`9,564,160 B`） |
-| **Linux (x64)** | `Zippix_0.2.0_amd64.AppImage` | **87.5 MB**（`87,505,400 B`） |
-| **macOS (arm64) CLI** | `zippix-v0.2.0-aarch64-apple-darwin.tar.gz` | **3.7 MB**（`3,737,419 B`） |
-| **Linux (x64) CLI** | `zippix-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` | **5.0 MB**（`5,021,240 B`） |
-| **Windows (x64) CLI** | `zippix-v0.2.0-x86_64-pc-windows-msvc.zip` | **6.3 MB**（`6,349,885 B`） |
+| **Windows (x64)** | `Zippix_0.2.1_x64-setup.exe`（NSIS） | **6.9 MB**（`6,937,396 B`） |
+| **macOS (Apple Silicon)** | `Zippix_0.2.1_aarch64.dmg` | **8.4 MB**（`8,379,985 B`） |
+| **Linux (x64)** | `Zippix_0.2.1_amd64.deb` | **9.2 MB**（`9,195,580 B`） |
+| **Linux (x64)** | `Zippix-0.2.1-1.x86_64.rpm` | **9.2 MB**（`9,201,277 B`） |
+| **Windows (x64)** | `Zippix_0.2.1_x64_en-US.msi` | **9.6 MB**（`9,596,928 B`） |
+| **Linux (x64)** | `Zippix_0.2.1_amd64.AppImage` | **87.5 MB**（`87,509,496 B`） |
+| **macOS (arm64) CLI** | `zippix-v0.2.1-aarch64-apple-darwin.tar.gz` | **3.7 MB**（`3,740,389 B`） |
+| **Linux (x64) CLI** | `zippix-v0.2.1-x86_64-unknown-linux-gnu.tar.gz` | **5.0 MB**（`5,022,912 B`） |
+| **Windows (x64) CLI** | `zippix-v0.2.1-x86_64-pc-windows-msvc.zip` | **6.6 MB**（`6,569,873 B`） |
 
 ---
 
