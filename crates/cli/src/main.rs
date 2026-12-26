@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -195,9 +196,13 @@ fn should_skip_dir(entry: &DirEntry) -> bool {
 
 fn collect_files(inputs: &[PathBuf]) -> Vec<CollectedFile> {
     let dir_count = inputs.iter().filter(|p| p.is_dir()).count();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut files = Vec::new();
     for input in inputs {
         if input.is_file() {
+            if !seen.insert(normalize_path_key(input)) {
+                continue;
+            }
             files.push(CollectedFile {
                 path: input.clone(),
                 rel_path: None,
@@ -218,6 +223,9 @@ fn collect_files(inputs: &[PathBuf]) -> Vec<CollectedFile> {
                 let path = entry.path();
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     if ImageFormat::from_extension(ext).is_some() {
+                        if !seen.insert(normalize_path_key(path)) {
+                            continue;
+                        }
                         let stripped = path.strip_prefix(input).ok().map(PathBuf::from);
                         let rel_path = match (&base_name, stripped) {
                             (Some(base), Some(rp)) => Some(base.join(rp)),
@@ -234,6 +242,142 @@ fn collect_files(inputs: &[PathBuf]) -> Vec<CollectedFile> {
         }
     }
     files
+}
+
+fn canonicalize_for_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let parent = path
+        .parent()
+        .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
+        .unwrap_or_else(|| Path::new("."));
+    if let (Ok(canon_parent), Some(name)) = (fs::canonicalize(parent), path.file_name()) {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let key_path = canonicalize_for_key(path);
+    #[cfg(target_os = "windows")]
+    {
+        let raw = key_path.to_string_lossy().replace('/', "\\");
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.to_lowercase()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        key_path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        key_path.to_string_lossy().to_string()
+    }
+}
+
+fn is_same_file_or_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if cfg!(any(target_os = "windows", target_os = "macos"))
+        && normalize_path_key(a) == normalize_path_key(b)
+    {
+        return true;
+    }
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+fn make_unique_path_avoiding(
+    path: PathBuf,
+    reserved: &HashSet<String>,
+    batch_source_keys: &HashSet<String>,
+) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    for idx in 1..100_000 {
+        let candidate = if ext.is_empty() {
+            parent.join(format!("{stem} ({idx})"))
+        } else {
+            parent.join(format!("{stem} ({idx}).{ext}"))
+        };
+        let key = normalize_path_key(&candidate);
+        if !reserved.contains(&key) && !batch_source_keys.contains(&key) && !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}
+
+struct OutputPathAllocator {
+    reserved: Mutex<HashSet<String>>,
+    batch_source_keys: HashSet<String>,
+}
+
+impl OutputPathAllocator {
+    fn new(batch_source_keys: HashSet<String>) -> Self {
+        Self {
+            reserved: Mutex::new(HashSet::new()),
+            batch_source_keys,
+        }
+    }
+
+    fn allocate(&self, orig_path: &Path, candidate: PathBuf, is_overwrite: bool) -> (PathBuf, bool) {
+        let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_key = normalize_path_key(orig_path);
+        let cand_key = normalize_path_key(&candidate);
+
+        if is_overwrite && cand_key == orig_key {
+            if !reserved.contains(&cand_key) {
+                reserved.insert(cand_key);
+                return (candidate, false);
+            }
+            let unique = make_unique_path_avoiding(candidate, &reserved, &self.batch_source_keys);
+            reserved.insert(normalize_path_key(&unique));
+            return (unique, true);
+        }
+
+        let collides = if is_overwrite {
+            reserved.contains(&cand_key)
+                || self.batch_source_keys.contains(&cand_key)
+                || (candidate.exists()
+                    && !same_file::is_same_file(&candidate, orig_path).unwrap_or(false))
+        } else {
+            cand_key == orig_key
+                || reserved.contains(&cand_key)
+                || self.batch_source_keys.contains(&cand_key)
+                || candidate.exists()
+        };
+
+        if collides {
+            let unique = make_unique_path_avoiding(candidate, &reserved, &self.batch_source_keys);
+            reserved.insert(normalize_path_key(&unique));
+            (unique, true)
+        } else {
+            reserved.insert(cand_key);
+            (candidate, false)
+        }
+    }
+}
+
+fn append_note(slot: &mut Option<String>, msg: impl Into<String>) {
+    let text = msg.into();
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(&text);
+        }
+        _ => *slot = Some(text),
+    }
 }
 
 fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -266,12 +410,18 @@ fn resolve_output_path(
         .unwrap_or_default();
     let new_ext = out_fmt.extension();
 
+    let same_format_ext = orig_ext == new_ext
+        || (orig_ext == "jpeg" && new_ext == "jpg")
+        || (orig_ext == "heif" && new_ext == "heic");
+
     if overwrite {
+        if same_format_ext {
+            return input.to_path_buf();
+        }
         return input.with_extension(new_ext);
     }
 
-    let same_ext = orig_ext == new_ext || (orig_ext == "jpeg" && new_ext == "jpg");
-    let effective_suffix = if same_ext && suffix.is_empty() && output_dir.is_none() {
+    let effective_suffix = if same_format_ext && suffix.is_empty() && output_dir.is_none() {
         "-zippix"
     } else {
         suffix
@@ -379,6 +529,12 @@ fn main() {
         preserve_icc: !args.strip_icc,
     };
 
+    let batch_source_keys: HashSet<String> = files
+        .iter()
+        .map(|f| normalize_path_key(&f.path))
+        .collect();
+    let allocator = OutputPathAllocator::new(batch_source_keys);
+
     let started = Instant::now();
     let total_in = AtomicU64::new(0);
     let total_out = AtomicU64::new(0);
@@ -428,8 +584,8 @@ fn main() {
         let in_len = data.len() as u64;
         let file_name = path.file_name().and_then(|s| s.to_str());
         match compress_bytes(&data, file_name, &opts) {
-            Ok(outcome) => {
-                let out_path = resolve_output_path(
+            Ok(mut outcome) => {
+                let candidate = resolve_output_path(
                     path,
                     entry.rel_path.as_deref(),
                     outcome.output_format,
@@ -438,40 +594,58 @@ fn main() {
                     &args.suffix,
                     args.overwrite,
                 );
-                if let Err(e) = write_atomic(&out_path, &outcome.bytes) {
-                    let err_msg = if is_zh {
-                        format!("写入失败: {e}")
-                    } else {
-                        format!("Write failed: {e}")
-                    };
-                    if args.json {
-                        if let Ok(mut list) = json_items.lock() {
-                            list.push(JsonItemResult {
-                                input: path.to_string_lossy().to_string(),
-                                output: Some(out_path.to_string_lossy().to_string()),
-                                status: "error",
-                                input_bytes: in_len,
-                                output_bytes: None,
-                                saved_bytes: None,
-                                saved_percent: None,
-                                input_format: Some(outcome.input_format),
-                                output_format: Some(outcome.output_format),
-                                width: Some(outcome.output_width),
-                                height: Some(outcome.output_height),
-                                elapsed_ms: item_start.elapsed().as_millis() as u64,
-                                note: outcome.note,
-                                error: Some(err_msg),
-                            });
-                        }
-                    } else {
-                        let tag = if is_zh { "失败" } else { "ERR" };
-                        eprintln!("[{tag}] {} — {err_msg}", out_path.display());
-                    }
-                    fail_count.fetch_add(1, Ordering::Relaxed);
-                    return;
+                let (out_path, renamed_collision) =
+                    allocator.allocate(path, candidate, args.overwrite);
+                if renamed_collision {
+                    let out_name = out_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("output");
+                    append_note(
+                        &mut outcome.note,
+                        format!("Saved as {out_name} to avoid overwriting existing file"),
+                    );
                 }
-                if args.overwrite && out_path != *path {
-                    let _ = fs::remove_file(path);
+
+                let same_as_orig = is_same_file_or_path(&out_path, path);
+                let skip_disk_write = args.overwrite && outcome.skipped_no_savings && same_as_orig;
+
+                if !skip_disk_write {
+                    if let Err(e) = write_atomic(&out_path, &outcome.bytes) {
+                        let err_msg = if is_zh {
+                            format!("写入失败: {e}")
+                        } else {
+                            format!("Write failed: {e}")
+                        };
+                        if args.json {
+                            if let Ok(mut list) = json_items.lock() {
+                                list.push(JsonItemResult {
+                                    input: path.to_string_lossy().to_string(),
+                                    output: Some(out_path.to_string_lossy().to_string()),
+                                    status: "error",
+                                    input_bytes: in_len,
+                                    output_bytes: None,
+                                    saved_bytes: None,
+                                    saved_percent: None,
+                                    input_format: Some(outcome.input_format),
+                                    output_format: Some(outcome.output_format),
+                                    width: Some(outcome.output_width),
+                                    height: Some(outcome.output_height),
+                                    elapsed_ms: item_start.elapsed().as_millis() as u64,
+                                    note: outcome.note,
+                                    error: Some(err_msg),
+                                });
+                            }
+                        } else {
+                            let tag = if is_zh { "失败" } else { "ERR" };
+                            eprintln!("[{tag}] {} — {err_msg}", out_path.display());
+                        }
+                        fail_count.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    if args.overwrite && !same_as_orig && out_path.exists() {
+                        let _ = fs::remove_file(path);
+                    }
                 }
                 let out_len = outcome.bytes.len() as u64;
                 total_in.fetch_add(in_len, Ordering::Relaxed);
@@ -677,6 +851,70 @@ mod tests {
             true,
         );
         assert_eq!(overwritten, PathBuf::from("/photos/sub/nested/cat.webp"));
+
+        let same_ext_upper = resolve_output_path(
+            Path::new("/photos/IMG_001.JPG"),
+            None,
+            ImageFormat::Jpeg,
+            None,
+            false,
+            "-zippix",
+            true,
+        );
+        assert_eq!(same_ext_upper, PathBuf::from("/photos/IMG_001.JPG"));
+
+        let same_fmt_jpeg = resolve_output_path(
+            Path::new("/photos/IMG_002.JPEG"),
+            None,
+            ImageFormat::Jpeg,
+            None,
+            false,
+            "-zippix",
+            true,
+        );
+        assert_eq!(same_fmt_jpeg, PathBuf::from("/photos/IMG_002.JPEG"));
+    }
+
+    #[test]
+    fn cli_allocator_prevents_collisions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a_gif = dir.path().join("a.gif");
+        let a_jpg = dir.path().join("a.jpg");
+        fs::write(&a_gif, b"gif").unwrap();
+        fs::write(&a_jpg, b"jpg").unwrap();
+
+        let sources: HashSet<String> = [normalize_path_key(&a_gif), normalize_path_key(&a_jpg)]
+            .into_iter()
+            .collect();
+        let alloc = OutputPathAllocator::new(sources);
+
+        let (p1, r1) = alloc.allocate(&a_jpg, a_jpg.clone(), true);
+        let (p2, r2) = alloc.allocate(&a_gif, dir.path().join("a.jpg"), true);
+        assert_eq!(p1, a_jpg);
+        assert!(!r1);
+        assert_eq!(p2, dir.path().join("a (1).jpg"));
+        assert!(r2);
+    }
+
+    #[test]
+    fn collect_files_deduplicates_overlapping_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.jpg");
+        fs::write(&a, b"png").unwrap();
+        fs::write(&b, b"jpg").unwrap();
+
+        let collected = collect_files(&[
+            dir.path().to_path_buf(),
+            a.clone(),
+            dir.path().join(".").join("a.png"),
+        ]);
+        let mut names: Vec<String> = collected
+            .into_iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["a.png", "b.jpg"]);
     }
 
     #[test]

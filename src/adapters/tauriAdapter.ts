@@ -9,12 +9,15 @@ import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type DownloadEvent } from '@tauri-apps/plugin-updater';
 import { APP_VERSION } from './index';
 import type {
+  AnimationKind,
   AppSettings,
+  BatchTaskOverride,
   EngineCompressOptions,
   ImageFormat,
   ImageTask,
   PlatformCapabilities,
   PreviewData,
+  RestoreResult,
   SaveMode,
   UpdateInfo,
   UpdateProgress,
@@ -27,6 +30,7 @@ export interface ScannedFile {
   size: number;
   format: ImageFormat;
   thumbKey: string;
+  animationKind: AnimationKind | null;
 }
 
 export function getDesktopThumbnailUrl(thumbKey: string): string {
@@ -49,6 +53,7 @@ export type DesktopBatchEvent =
         outputHeight: number;
         elapsedMs: number;
         skippedNoSavings: boolean;
+        canRestore: boolean;
         note: string | null;
       };
     }
@@ -146,19 +151,25 @@ export async function startDesktopBatch(
   options: EngineCompressOptions,
   outputConfig: DesktopOutputConfig,
   threads: number,
-  onEvent: (event: DesktopBatchEvent) => void
+  onEvent: (event: DesktopBatchEvent) => void,
+  taskOverrides?: Map<string, BatchTaskOverride>
 ): Promise<void> {
   const channel = new Channel<DesktopBatchEvent>();
   channel.onmessage = onEvent;
 
   await invoke('compress_batch', {
     batchId,
-    tasks: tasks.map((t) => ({
-      id: t.id,
-      path: t.sourcePath!,
-      name: t.name,
-      relativePath: t.relativePath ?? null,
-    })),
+    tasks: tasks.map((t) => {
+      const ov = taskOverrides?.get(t.id);
+      return {
+        id: t.id,
+        path: t.sourcePath!,
+        name: t.name,
+        relativePath: t.relativePath ?? null,
+        targetFormatOverride: ov?.targetFormatOverride ?? null,
+        skipResize: Boolean(ov?.skipResize),
+      };
+    }),
     options,
     outputConfig,
     threads,
@@ -172,6 +183,29 @@ export async function cancelDesktopBatch(batchId: string): Promise<void> {
 
 export async function clearDesktopSessionBackups(): Promise<void> {
   await invoke('clear_session_backups');
+}
+
+export async function dismissDesktopSessionBackups(paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  await invoke('dismiss_session_backups', { paths });
+}
+
+export async function restoreDesktopOriginals(paths: string[]): Promise<RestoreResult[]> {
+  return invoke<RestoreResult[]>('restore_originals', { paths });
+}
+
+export async function confirmDesktopCloseApp(): Promise<void> {
+  await invoke('confirm_close_app');
+}
+
+export async function listenDesktopCloseRequested(
+  onCount: (count: number) => void
+): Promise<() => void> {
+  return listen<number>('zippix://close-requested-with-attention', (event) => {
+    if (typeof event.payload === 'number' && event.payload > 0) {
+      onCount(event.payload);
+    }
+  });
 }
 
 export async function revealInFolder(path: string): Promise<void> {

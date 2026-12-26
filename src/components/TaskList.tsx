@@ -2,10 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  CheckSquare,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
+  RefreshCw,
   RotateCcw,
+  Trash2,
+  Undo2,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { ImageTask, TaskFilter } from '../types';
@@ -39,11 +43,25 @@ interface TaskListProps {
   isDragging: boolean;
   isScanning: boolean;
   isRunning: boolean;
+  isRestoring: boolean;
+  modalOpen?: boolean;
+  selectionMode: boolean;
+  selectedIds: Set<string>;
+  onToggleSelectionMode: () => void;
+  onExitSelectionMode: () => void;
+  onToggleSelectTask: (id: string, shiftKey: boolean) => void;
+  onToggleSelectAllFiltered: () => void;
+  onSelectAllFiltered: () => void;
+  onClearSelection: () => void;
+  onRestoreSelected: () => void;
+  onRecompressSelected: () => void;
+  onRemoveSelected: () => void;
   onEmptyClick: () => void;
   onCompare: (task: ImageTask) => void;
   onReveal: (path: string) => void;
   onDownload: (task: ImageTask) => void;
   onRecompress: (task: ImageTask) => void;
+  onRestore: (task: ImageTask) => void;
   onRetryFailed: () => void;
   onRemove: (id: string) => void;
 }
@@ -58,18 +76,80 @@ export function TaskList({
   isDragging,
   isScanning,
   isRunning,
+  isRestoring,
+  modalOpen = false,
+  selectionMode,
+  selectedIds,
+  onToggleSelectionMode,
+  onExitSelectionMode,
+  onToggleSelectTask,
+  onToggleSelectAllFiltered,
+  onSelectAllFiltered,
+  onClearSelection,
+  onRestoreSelected,
+  onRecompressSelected,
+  onRemoveSelected,
   onEmptyClick,
   onCompare,
   onReveal,
   onDownload,
   onRecompress,
+  onRestore,
   onRetryFailed,
   onRemove,
 }: TaskListProps) {
   const { dict } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(380);
+
+  const inViewSelectedCount = useMemo(
+    () => filteredTasks.reduce((acc, t) => acc + (selectedIds.has(t.id) ? 1 : 0), 0),
+    [filteredTasks, selectedIds]
+  );
+  const allInViewSelected =
+    filteredTasks.length > 0 && inViewSelectedCount === filteredTasks.length;
+  const someInViewSelected =
+    inViewSelectedCount > 0 && inViewSelectedCount < filteredTasks.length;
+
+  const restorableSelectedCount = useMemo(() => {
+    if (!isDesktop || selectedIds.size === 0) return 0;
+    return tasks.reduce(
+      (acc, t) => acc + (selectedIds.has(t.id) && t.canRestore && t.sourcePath ? 1 : 0),
+      0
+    );
+  }, [isDesktop, tasks, selectedIds]);
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someInViewSelected;
+    }
+  }, [someInViewSelected, selectionMode]);
+
+  useEffect(() => {
+    if (!selectionMode || modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        onExitSelectionMode();
+      } else if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        onSelectAllFiltered();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectionMode, modalOpen, onExitSelectionMode, onSelectAllFiltered]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -175,6 +255,22 @@ export function TaskList({
           }}
         >
           <div className="flex items-center gap-1.5 overflow-x-auto">
+            {selectionMode && !isEmpty && (
+              <label
+                className="mr-1 flex shrink-0 cursor-pointer items-center gap-1.5 pr-1 text-[11px] font-medium"
+                style={{ color: 'var(--text-primary)' }}
+                title={dict.filters.selectAllInView}
+              >
+                <input
+                  ref={selectAllRef}
+                  type="checkbox"
+                  checked={allInViewSelected}
+                  disabled={filteredTasks.length === 0}
+                  onChange={onToggleSelectAllFiltered}
+                  className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)] disabled:cursor-not-allowed"
+                />
+              </label>
+            )}
             {filterItems.map((item) => {
               const active = filter === item.key && !isEmpty;
               const highlightDanger = Boolean(item.danger && item.count > 0);
@@ -240,18 +336,110 @@ export function TaskList({
             })}
           </div>
 
-          {counts.error > 0 && !isRunning && (
-            <button
-              type="button"
-              onClick={onRetryFailed}
-              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
-              style={{ background: 'var(--danger)' }}
-            >
-              <RotateCcw className="h-3 w-3" />
-              {dict.filters.retryFailed(counts.error)}
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {counts.error > 0 && !isRunning && !isRestoring && (
+              <button
+                type="button"
+                onClick={onRetryFailed}
+                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
+                style={{ background: 'var(--danger)' }}
+              >
+                <RotateCcw className="h-3 w-3" />
+                {dict.filters.retryFailed(counts.error)}
+              </button>
+            )}
+            {!isEmpty && (
+              <button
+                type="button"
+                onClick={onToggleSelectionMode}
+                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: selectionMode ? 'var(--accent-soft)' : 'transparent',
+                  borderColor: selectionMode ? 'var(--accent)' : 'var(--border-color)',
+                  color: selectionMode ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                <CheckSquare className="h-3 w-3 shrink-0" />
+                {selectionMode ? dict.filters.doneSelecting : dict.filters.select}
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Batch selection toolbar */}
+        {selectionMode && !isEmpty && (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+            style={{
+              background: 'var(--accent-soft)',
+              borderColor: 'var(--border-color)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <div className="flex items-center gap-2 text-[11px] font-medium">
+              <span style={{ color: 'var(--accent)' }}>
+                {dict.filters.selectedCount(selectedIds.size, inViewSelectedCount)}
+              </span>
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearSelection}
+                  className="cursor-pointer underline-offset-2 hover:underline"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {dict.filters.clearSelection}
+                </button>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {isDesktop && restorableSelectedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={isRunning || isRestoring}
+                  onClick={onRestoreSelected}
+                  className="flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{ background: 'var(--warning)' }}
+                >
+                  {isRestoring ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : (
+                    <Undo2 className="h-3 w-3 shrink-0" />
+                  )}
+                  {dict.filters.restoreSelected(restorableSelectedCount)}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isRunning || isRestoring || selectedIds.size === 0}
+                onClick={onRecompressSelected}
+                className="flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-color)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <RefreshCw className="h-3 w-3 shrink-0" />
+                {dict.filters.recompressSelected(selectedIds.size)}
+              </button>
+              <button
+                type="button"
+                disabled={isRestoring || selectedIds.size === 0}
+                onClick={onRemoveSelected}
+                className="flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-color)',
+                  color: 'var(--danger)',
+                }}
+              >
+                <Trash2 className="h-3 w-3 shrink-0" />
+                {dict.filters.removeSelected(selectedIds.size)}
+              </button>
+            </div>
+          </div>
+        )}
 
         {isEmpty ? (
           <div
@@ -308,10 +496,15 @@ export function TaskList({
                           task={task}
                           isDesktop={isDesktop}
                           isRunning={isRunning}
+                          isRestoring={isRestoring}
+                          selectionMode={selectionMode}
+                          selected={selectedIds.has(task.id)}
+                          onToggleSelect={onToggleSelectTask}
                           onCompare={onCompare}
                           onReveal={onReveal}
                           onDownload={onDownload}
                           onRecompress={onRecompress}
+                          onRestore={onRestore}
                           onRemove={onRemove}
                         />
                       </div>

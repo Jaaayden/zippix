@@ -5,6 +5,7 @@ import { isMacPlatform } from '../utils/platform';
 interface ActionBarProps {
   isDesktop: boolean;
   isRunning: boolean;
+  isRestoring?: boolean;
   taskCount: number;
   completedCount: number;
   settingsChanged?: boolean;
@@ -20,6 +21,7 @@ interface ActionBarProps {
 export function ActionBar({
   isDesktop,
   isRunning,
+  isRestoring = false,
   taskCount,
   completedCount,
   settingsChanged = false,
@@ -47,11 +49,12 @@ export function ActionBar({
         <button
           type="button"
           onClick={onAddFiles}
+          disabled={isRestoring}
           title={addImagesTitle}
-          className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-4 py-1.5 text-sm font-medium text-white shadow-sm transition-colors"
+          className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-4 py-1.5 text-sm font-medium text-white shadow-sm transition-colors disabled:cursor-not-allowed disabled:opacity-45"
           style={{ background: 'var(--accent)' }}
           onMouseEnter={(e) => {
-            e.currentTarget.style.background = 'var(--accent-hover)';
+            if (!isRestoring) e.currentTarget.style.background = 'var(--accent-hover)';
           }}
           onMouseLeave={(e) => {
             e.currentTarget.style.background = 'var(--accent)';
@@ -65,8 +68,9 @@ export function ActionBar({
           <button
             type="button"
             onClick={onAddFolder}
+            disabled={isRestoring}
             title={addFolderTitle}
-            className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-sm font-medium transition-colors hover:bg-[var(--bg-hover)]"
+            className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-sm font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               borderColor: 'var(--border-color)',
               color: 'var(--text-primary)',
@@ -97,7 +101,7 @@ export function ActionBar({
         <button
           type="button"
           onClick={onClearCompleted}
-          disabled={completedCount === 0}
+          disabled={completedCount === 0 || isRestoring}
           title={dict.actions.clearCompletedTitle}
           className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-sm font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           style={{
@@ -112,7 +116,7 @@ export function ActionBar({
         <button
           type="button"
           onClick={onClearList}
-          disabled={taskCount === 0}
+          disabled={taskCount === 0 || isRestoring}
           className="flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-sm font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           style={{
             borderColor: 'var(--border-color)',
@@ -141,7 +145,7 @@ export function ActionBar({
           <button
             type="button"
             onClick={onRecompressAll}
-            disabled={taskCount === 0}
+            disabled={taskCount === 0 || isRestoring}
             title={
               settingsChanged && taskCount > 0
                 ? dict.actions.recompressChangedTitle

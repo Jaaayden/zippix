@@ -119,10 +119,18 @@ fn write_node(node: &roxmltree::Node<'_, '_>, out: &mut String, decimals: usize,
             }
             out.push_str(local);
 
-            // Preserve required namespace declarations
+            // Preserve only namespace declarations newly introduced or overridden on this element.
+            let parent = node.parent();
             for ns in node.namespaces() {
                 let uri = ns.uri();
                 if strip_meta && is_editor_ns(Some(uri)) {
+                    continue;
+                }
+                let inherited = parent.is_some_and(|p| {
+                    p.namespaces()
+                        .any(|pn| pn.name() == ns.name() && pn.uri() == uri)
+                });
+                if inherited {
                     continue;
                 }
                 match ns.name() {

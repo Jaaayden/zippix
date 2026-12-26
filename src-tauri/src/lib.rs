@@ -3,10 +3,9 @@ mod io;
 mod thumb;
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use tauri::Emitter;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub fn run() {
     let state = commands::AppState::new();
@@ -43,23 +42,55 @@ pub fn run() {
             commands::compress_batch,
             commands::cancel_batch,
             commands::clear_session_backups,
+            commands::dismiss_session_backups,
+            commands::restore_originals,
+            commands::confirm_close_app,
             commands::reveal_in_folder,
             commands::read_preview_data,
             commands::take_pending_open_paths,
         ])
-        .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if let Some(state) = window.try_state::<commands::AppState>() {
+                    if !state.close_confirmed.load(Ordering::SeqCst) {
+                        let count = state.unresolved_attention_backup_count();
+                        if count > 0 {
+                            api.prevent_close();
+                            let _ = window.emit("zippix://close-requested-with-attention", count);
+                        }
+                    }
+                }
+            }
+            tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.try_state::<commands::AppState>() {
                     state.clear_backups();
                 }
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building Zippix");
 
-    app.run(|app_handle, event| {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            let state = app_handle.state::<commands::AppState>();
+            if !state.close_confirmed.load(Ordering::SeqCst) {
+                let count = state.unresolved_attention_backup_count();
+                if count > 0 {
+                    api.prevent_exit();
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app_handle.emit("zippix://close-requested-with-attention", count);
+                }
+            }
+        }
+        tauri::RunEvent::Exit => {
+            app_handle.state::<commands::AppState>().clear_backups();
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let tauri::RunEvent::Opened { urls } = event {
+        tauri::RunEvent::Opened { urls } => {
             let paths: Vec<String> = urls
                 .into_iter()
                 .filter_map(|u| u.to_file_path().ok())
@@ -78,7 +109,6 @@ pub fn run() {
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (app_handle, event);
+        _ => {}
     });
 }

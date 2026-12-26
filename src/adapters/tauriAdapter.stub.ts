@@ -1,11 +1,14 @@
 import { APP_VERSION } from './index';
 import type {
+  AnimationKind,
   AppSettings,
+  BatchTaskOverride,
   EngineCompressOptions,
   ImageFormat,
   ImageTask,
   PlatformCapabilities,
   PreviewData,
+  RestoreResult,
   SaveMode,
   UpdateInfo,
   UpdateProgress,
@@ -18,6 +21,7 @@ export interface ScannedFile {
   size: number;
   format: ImageFormat;
   thumbKey: string;
+  animationKind: AnimationKind | null;
 }
 
 export function getDesktopThumbnailUrl(_thumbKey: string): string {
@@ -40,6 +44,7 @@ export type DesktopBatchEvent =
         outputHeight: number;
         elapsedMs: number;
         skippedNoSavings: boolean;
+        canRestore: boolean;
         note: string | null;
       };
     }
@@ -110,12 +115,27 @@ export async function startDesktopBatch(
   _options: EngineCompressOptions,
   _outputConfig: DesktopOutputConfig,
   _threads: number,
-  _onEvent: (event: DesktopBatchEvent) => void
+  _onEvent: (event: DesktopBatchEvent) => void,
+  _taskOverrides?: Map<string, BatchTaskOverride>
 ): Promise<void> {}
 
 export async function cancelDesktopBatch(_batchId: string): Promise<void> {}
 
 export async function clearDesktopSessionBackups(): Promise<void> {}
+
+export async function dismissDesktopSessionBackups(_paths: string[]): Promise<void> {}
+
+export async function restoreDesktopOriginals(_paths: string[]): Promise<RestoreResult[]> {
+  return [];
+}
+
+export async function confirmDesktopCloseApp(): Promise<void> {}
+
+export async function listenDesktopCloseRequested(
+  _onCount: (count: number) => void
+): Promise<() => void> {
+  return () => {};
+}
 
 export async function revealInFolder(_path: string): Promise<void> {}
 

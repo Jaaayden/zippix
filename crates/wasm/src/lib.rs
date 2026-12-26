@@ -1,8 +1,8 @@
 use js_sys::{Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use zippix_core::{
-    compress_bytes, compress_rgba_with_meta, decode_and_resize, exif, metadata, CompressOptions,
-    DecodedImage, EncodeMetadata, ImageFormat, ResizeOptions,
+    compress_bytes, compress_rgba_with_meta, decode_and_resize, detect_animation, detect_format,
+    exif, metadata, CompressOptions, DecodedImage, EncodeMetadata, ImageFormat, ResizeOptions,
 };
 
 fn js_err(msg: impl ToString) -> JsValue {
@@ -228,6 +228,17 @@ pub fn resize_rgba_wasm(
         &JsValue::from_f64(resized.height as f64),
     )?;
     Ok(obj.into())
+}
+
+#[wasm_bindgen]
+pub fn detect_animation_wasm(input: &[u8], file_name: &str) -> JsValue {
+    let Some(format) = detect_format(input, Some(file_name)) else {
+        return JsValue::NULL;
+    };
+    match detect_animation(input, format) {
+        Some(kind) => JsValue::from_str(kind.as_str()),
+        None => JsValue::NULL,
+    }
 }
 
 #[wasm_bindgen]

@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APP_VERSION, isTauriRuntime } from './adapters';
 import {
+  confirmDesktopCloseApp,
   getDesktopAppVersion,
   getDesktopCapabilities,
+  listenDesktopCloseRequested,
   loadDesktopSettings,
   openExternalUrl,
   pickDesktopDirectory,
@@ -22,8 +24,10 @@ import {
   scanWebFiles,
 } from './adapters/webAdapter';
 import { ActionBar } from './components/ActionBar';
+import { AnimatedGuardModal } from './components/AnimatedGuardModal';
 import { CompareModal } from './components/CompareModal';
 import { CompressControlPanel } from './components/CompressControlPanel';
+import { ConfirmRiskModal } from './components/ConfirmRiskModal';
 import { HeaderBar } from './components/HeaderBar';
 import { SettingsModal } from './components/SettingsModal';
 import { TaskList } from './components/TaskList';
@@ -93,6 +97,10 @@ export default function App() {
   const [previewData, setPreviewData] = useState<PreviewData | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [lastAppliedSettingsKey, setLastAppliedSettingsKey] = useState<string | null>(null);
+  const [riskConfirmMode, setRiskConfirmMode] = useState<
+    'close' | 'clearAll' | 'clearCompleted' | null
+  >(null);
+  const [closeRiskCount, setCloseRiskCount] = useState(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const webDirHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
@@ -276,9 +284,74 @@ export default function App() {
     }
   }, [batch.counts.total]);
 
+  // Listen for desktop window close / Cmd+Q when unresolved attention backups exist
+  useEffect(() => {
+    if (!isDesktop) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    listenDesktopCloseRequested((count) => {
+      if (!active) return;
+      setCloseRiskCount(count);
+      setRiskConfirmMode('close');
+    }).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [isDesktop]);
+
+  const clearingCompletedRiskCount = useMemo(() => {
+    if (!isDesktop) return 0;
+    return batch.tasks.reduce(
+      (acc, t) =>
+        acc +
+        ((t.status === 'done' || t.status === 'skipped') &&
+        t.canRestore &&
+        Boolean(t.note)
+          ? 1
+          : 0),
+      0
+    );
+  }, [isDesktop, batch.tasks]);
+
+  const handleRequestClearList = useCallback(() => {
+    if (batch.isRestoring) return;
+    if (isDesktop && batch.counts.unresolvedAttentionBackups > 0) {
+      setRiskConfirmMode('clearAll');
+      return;
+    }
+    batch.handleClearList();
+  }, [
+    isDesktop,
+    batch.isRestoring,
+    batch.counts.unresolvedAttentionBackups,
+    batch.handleClearList,
+  ]);
+
+  const handleRequestClearCompleted = useCallback(() => {
+    if (batch.isRestoring) return;
+    if (isDesktop && clearingCompletedRiskCount > 0) {
+      setRiskConfirmMode('clearCompleted');
+      return;
+    }
+    batch.handleClearCompleted();
+  }, [
+    isDesktop,
+    batch.isRestoring,
+    clearingCompletedRiskCount,
+    batch.handleClearCompleted,
+  ]);
+
   const settingsChanged =
     batch.counts.total > 0 &&
     !batch.isRunning &&
+    !batch.isRestoring &&
     lastAppliedSettingsKey !== null &&
     currentSettingsKey !== lastAppliedSettingsKey;
 
@@ -293,19 +366,27 @@ export default function App() {
   });
 
   const handleAddFiles = useCallback(async () => {
+    if (batch.isRestoring) return;
     if (isDesktop) {
       const paths = await pickDesktopFiles(dict.app.dialogImagesFilter);
       await batch.addDesktopPaths(paths);
     } else {
       fileInputRef.current?.click();
     }
-  }, [isDesktop, dict.app.dialogImagesFilter, batch.addDesktopPaths]);
+  }, [isDesktop, batch.isRestoring, dict.app.dialogImagesFilter, batch.addDesktopPaths]);
 
   const handleAddFolder = useCallback(async () => {
-    if (!isDesktop) return;
+    if (!isDesktop || batch.isRestoring) return;
     const dir = await pickDesktopDirectory();
     if (dir) await batch.addDesktopPaths([dir]);
-  }, [isDesktop, batch.addDesktopPaths]);
+  }, [isDesktop, batch.isRestoring, batch.addDesktopPaths]);
+
+  const anyModalOpen =
+    settingsOpen ||
+    updater.updateModalOpen ||
+    compareTask !== null ||
+    batch.pendingAnimatedPrompt !== null ||
+    riskConfirmMode !== null;
 
   // Global keyboard shortcuts (Cmd/Ctrl+O, Cmd/Ctrl+Shift+O, Cmd/Ctrl+,)
   useEffect(() => {
@@ -313,11 +394,12 @@ export default function App() {
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       const key = e.key.toLowerCase();
       if (key === ',') {
+        if (anyModalOpen && !settingsOpen) return;
         e.preventDefault();
         setSettingsOpen(true);
         return;
       }
-      if (settingsOpen || updater.updateModalOpen || compareTask) return;
+      if (anyModalOpen || batch.isRestoring) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -340,9 +422,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     isDesktop,
+    anyModalOpen,
+    batch.isRestoring,
     settingsOpen,
-    updater.updateModalOpen,
-    compareTask,
     handleAddFiles,
     handleAddFolder,
   ]);
@@ -465,11 +547,25 @@ export default function App() {
           isDragging={batch.isDragging}
           isScanning={batch.isScanning}
           isRunning={batch.isRunning}
+          isRestoring={batch.isRestoring}
+          modalOpen={anyModalOpen}
+          selectionMode={batch.selectionMode}
+          selectedIds={batch.selectedIds}
+          onToggleSelectionMode={batch.toggleSelectionMode}
+          onExitSelectionMode={batch.exitSelectionMode}
+          onToggleSelectTask={batch.toggleSelectTask}
+          onToggleSelectAllFiltered={batch.toggleSelectAllFiltered}
+          onSelectAllFiltered={batch.selectAllFiltered}
+          onClearSelection={batch.clearSelection}
+          onRestoreSelected={batch.handleRestoreSelected}
+          onRecompressSelected={batch.handleRecompressSelected}
+          onRemoveSelected={batch.handleRemoveSelected}
           onEmptyClick={handleAddFiles}
           onCompare={handleOpenCompare}
           onReveal={handleRevealTask}
           onDownload={handleDownloadTask}
           onRecompress={batch.handleRecompressOne}
+          onRestore={batch.handleRestoreOne}
           onRetryFailed={batch.handleRetryFailed}
           onRemove={batch.handleRemoveTask}
         />
@@ -477,6 +573,7 @@ export default function App() {
         <ActionBar
           isDesktop={isDesktop}
           isRunning={batch.isRunning}
+          isRestoring={batch.isRestoring}
           taskCount={batch.counts.total}
           completedCount={batch.counts.completed}
           settingsChanged={settingsChanged}
@@ -485,8 +582,8 @@ export default function App() {
           onDownloadZip={() => {
             void downloadAllAsZip(batch.tasks);
           }}
-          onClearCompleted={batch.handleClearCompleted}
-          onClearList={batch.handleClearList}
+          onClearCompleted={handleRequestClearCompleted}
+          onClearList={handleRequestClearList}
           onStop={batch.handleStop}
           onRecompressAll={batch.handleRecompressAll}
         />
@@ -541,7 +638,47 @@ export default function App() {
           task={compareTask}
           preview={previewData}
           loading={previewLoading}
+          isDesktop={isDesktop}
+          isRunning={batch.isRunning}
+          isRestoring={batch.isRestoring}
+          onRestore={batch.handleRestoreOne}
           onClose={handleCloseCompare}
+        />
+
+        <AnimatedGuardModal
+          open={batch.pendingAnimatedPrompt !== null}
+          animatedTasks={batch.pendingAnimatedPrompt?.animatedTasks ?? []}
+          isOverwrite={isDesktop && compressSettings.saveMode === 'overwrite'}
+          onChoose={batch.resolveAnimatedPrompt}
+        />
+
+        <ConfirmRiskModal
+          mode={riskConfirmMode}
+          count={
+            riskConfirmMode === 'close'
+              ? Math.max(closeRiskCount, batch.counts.unresolvedAttentionBackups)
+              : riskConfirmMode === 'clearCompleted'
+                ? clearingCompletedRiskCount
+                : batch.counts.unresolvedAttentionBackups
+          }
+          onReviewAttention={() => {
+            setRiskConfirmMode(null);
+            setSettingsOpen(false);
+            handleCloseCompare();
+            batch.setFilter('attention');
+          }}
+          onConfirmAnyway={() => {
+            const m = riskConfirmMode;
+            setRiskConfirmMode(null);
+            if (m === 'close') {
+              void confirmDesktopCloseApp();
+            } else if (m === 'clearCompleted') {
+              batch.handleClearCompleted();
+            } else {
+              batch.handleClearList();
+            }
+          }}
+          onCancel={() => setRiskConfirmMode(null)}
         />
 
         <span className="sr-only">Zippix {appVersion}</span>

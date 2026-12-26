@@ -14,19 +14,56 @@ use tauri::{AppHandle, Manager, State};
 use tempfile::TempDir;
 use walkdir::{DirEntry, WalkDir};
 use zippix_core::{
-    compress_bytes_with_thumbnail, detect_format, platform_capabilities, CompressOptions,
-    DecodedImage, ImageFormat, ResizeMode, ResizeOptions,
+    compress_bytes_with_thumbnail, detect_format, platform_capabilities, AnimationKind,
+    CompressOptions, DecodedImage, ImageFormat, ResizeMode, ResizeOptions, TargetFormat,
 };
 
-use crate::io::{make_unique_path, resolve_output_path, write_atomic};
+use crate::io::{
+    detect_animation_from_file, is_same_file_or_path, normalize_path_key,
+    remove_old_original_desktop, resolve_output_path, write_atomic, OutputPathAllocator,
+};
 use crate::thumb::{CachedThumbnail, ThumbStore, THUMBNAIL_MAX_DIM};
+
+fn append_note(slot: &mut Option<String>, msg: impl Into<String>) {
+    let text = msg.into();
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(&text);
+        }
+        _ => *slot = Some(text),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupEntry {
+    pub original_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub current_output_path: Option<PathBuf>,
+    pub overwritten: bool,
+    pub restored: bool,
+    pub has_attention: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub original_path: String,
+    pub ok: bool,
+    pub restored_path: Option<String>,
+    pub removed_output_path: Option<String>,
+    pub error: Option<String>,
+}
 
 pub struct AppState {
     pub active_batches: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub backup_dir: Mutex<Option<TempDir>>,
-    pub backups: Mutex<HashMap<PathBuf, PathBuf>>,
+    pub backups: Mutex<HashMap<String, BackupEntry>>,
+    pub backup_seq: AtomicUsize,
+    pub non_overwrite_outputs: Mutex<HashMap<String, PathBuf>>,
     pub pending_open_paths: Mutex<Vec<String>>,
     pub frontend_ready: AtomicBool,
+    pub close_confirmed: AtomicBool,
     pub thumbs: ThumbStore,
 }
 
@@ -36,18 +73,34 @@ impl AppState {
             active_batches: Mutex::new(HashMap::new()),
             backup_dir: Mutex::new(None),
             backups: Mutex::new(HashMap::new()),
+            backup_seq: AtomicUsize::new(0),
+            non_overwrite_outputs: Mutex::new(HashMap::new()),
             pending_open_paths: Mutex::new(Vec::new()),
             frontend_ready: AtomicBool::new(false),
+            close_confirmed: AtomicBool::new(false),
             thumbs: ThumbStore::new(),
         }
     }
 
+    pub fn get_existing_backup_path(&self, original_path: &Path) -> Option<PathBuf> {
+        let key = normalize_path_key(original_path);
+        self.backups
+            .lock()
+            .ok()
+            .and_then(|b| b.get(&key).map(|e| e.backup_path.clone()))
+            .filter(|p| p.exists())
+    }
+
     pub fn ensure_backup(&self, original_path: &Path) -> Result<PathBuf, String> {
+        let key = normalize_path_key(original_path);
         let mut backups = self.backups.lock().map_err(|e| e.to_string())?;
-        if let Some(existing) = backups.get(original_path) {
-            if existing.exists() {
-                return Ok(existing.clone());
+        if let Some(existing) = backups.get(&key) {
+            if existing.backup_path.exists() {
+                return Ok(existing.backup_path.clone());
             }
+        }
+        if !original_path.exists() {
+            return Err("Original file no longer exists".to_string());
         }
         let mut dir_guard = self.backup_dir.lock().map_err(|e| e.to_string())?;
         if dir_guard.is_none() {
@@ -57,7 +110,7 @@ impl AppState {
         let dir = dir_guard.as_ref().unwrap().path();
         let file_name = format!(
             "bk_{}_{}",
-            backups.len(),
+            self.backup_seq.fetch_add(1, Ordering::Relaxed),
             original_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -65,8 +118,30 @@ impl AppState {
         );
         let dst = dir.join(file_name);
         fs::copy(original_path, &dst).map_err(|e| format!("Failed to back up original file: {e}"))?;
-        backups.insert(original_path.to_path_buf(), dst.clone());
+        backups.insert(
+            key,
+            BackupEntry {
+                original_path: original_path.to_path_buf(),
+                backup_path: dst.clone(),
+                current_output_path: None,
+                overwritten: false,
+                restored: false,
+                has_attention: false,
+            },
+        );
         Ok(dst)
+    }
+
+    pub fn unresolved_attention_backup_count(&self) -> usize {
+        self.backups
+            .lock()
+            .ok()
+            .map(|map| {
+                map.values()
+                    .filter(|e| e.overwritten && !e.restored && e.has_attention)
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// Returns `true` if the frontend is already ready to receive an emitted event,
@@ -94,14 +169,122 @@ impl AppState {
         std::mem::take(&mut *pending)
     }
 
+    pub fn dismiss_backups(&self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let has_active_batch = self
+            .active_batches
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(true);
+        let keys: Vec<String> = paths
+            .iter()
+            .map(|p| normalize_path_key(Path::new(p)))
+            .collect();
+        let mut removed_files = Vec::new();
+        if let Ok(mut b) = self.backups.lock() {
+            for key in &keys {
+                if let Some(entry) = b.remove(key) {
+                    removed_files.push(entry.backup_path);
+                }
+            }
+        }
+        if let Ok(mut n) = self.non_overwrite_outputs.lock() {
+            for key in &keys {
+                n.remove(key);
+            }
+        }
+        if !has_active_batch {
+            for path in removed_files {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
     pub fn clear_backups(&self) {
         if let Ok(mut b) = self.backups.lock() {
             b.clear();
+        }
+        if let Ok(mut n) = self.non_overwrite_outputs.lock() {
+            n.clear();
         }
         if let Ok(mut d) = self.backup_dir.lock() {
             d.take();
         }
         self.thumbs.clear();
+    }
+}
+
+fn restore_entry_in_map(
+    backups: &mut HashMap<String, BackupEntry>,
+    original_path_str: &str,
+) -> RestoreResult {
+    let key = normalize_path_key(Path::new(original_path_str));
+    let Some(entry) = backups.get_mut(&key) else {
+        return RestoreResult {
+            original_path: original_path_str.to_string(),
+            ok: false,
+            restored_path: None,
+            removed_output_path: None,
+            error: Some("No session backup available for this file".to_string()),
+        };
+    };
+
+    if !entry.backup_path.exists() {
+        return RestoreResult {
+            original_path: original_path_str.to_string(),
+            ok: false,
+            restored_path: None,
+            removed_output_path: None,
+            error: Some("Session backup file is missing".to_string()),
+        };
+    }
+
+    let bytes = match fs::read(&entry.backup_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return RestoreResult {
+                original_path: original_path_str.to_string(),
+                ok: false,
+                restored_path: None,
+                removed_output_path: None,
+                error: Some(format!("Failed to read backup: {e}")),
+            };
+        }
+    };
+
+    if let Err(e) = write_atomic(&entry.original_path, &bytes, true) {
+        return RestoreResult {
+            original_path: original_path_str.to_string(),
+            ok: false,
+            restored_path: None,
+            removed_output_path: None,
+            error: Some(format!("Failed to restore original file: {e}")),
+        };
+    }
+
+    let mut removed_output_path = None;
+    if let Some(prev_out) = entry.current_output_path.take() {
+        if !is_same_file_or_path(&prev_out, &entry.original_path)
+            && entry.original_path.exists()
+            && prev_out.exists()
+            && fs::remove_file(&prev_out).is_ok()
+        {
+            removed_output_path = Some(prev_out.to_string_lossy().to_string());
+        }
+    }
+
+    entry.overwritten = false;
+    entry.restored = true;
+    entry.has_attention = false;
+
+    RestoreResult {
+        original_path: original_path_str.to_string(),
+        ok: true,
+        restored_path: Some(entry.original_path.to_string_lossy().to_string()),
+        removed_output_path,
+        error: None,
     }
 }
 
@@ -235,6 +418,7 @@ pub struct ScannedFile {
     pub size: u64,
     pub format: ImageFormat,
     pub thumb_key: String,
+    pub animation_kind: Option<AnimationKind>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,6 +428,10 @@ pub struct BatchTaskInput {
     pub path: String,
     pub name: String,
     pub relative_path: Option<String>,
+    #[serde(default)]
+    pub target_format_override: Option<TargetFormat>,
+    #[serde(default)]
+    pub skip_resize: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -282,6 +470,8 @@ pub enum BatchEvent {
         elapsed_ms: u64,
         #[serde(rename = "skippedNoSavings")]
         skipped_no_savings: bool,
+        #[serde(rename = "canRestore")]
+        can_restore: bool,
         note: Option<String>,
     },
     Failed {
@@ -370,13 +560,14 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
             let Some(format) = ImageFormat::from_extension(ext) else {
                 continue;
             };
-            if seen.insert(root.clone()) {
+            if seen.insert(normalize_path_key(&root)) {
                 let size = fs::metadata(&root).map(|m| m.len()).unwrap_or(0);
                 let name = root
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("image")
                     .to_string();
+                let animation_kind = detect_animation_from_file(&root, format);
                 out.push(ScannedFile {
                     path: root.to_string_lossy().to_string(),
                     name,
@@ -384,6 +575,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
                     size,
                     format,
                     thumb_key: String::new(),
+                    animation_kind,
                 });
             }
         } else if root.is_dir() {
@@ -404,7 +596,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
                     continue;
                 };
                 let p = path_ref.to_path_buf();
-                if !seen.insert(p.clone()) {
+                if !seen.insert(normalize_path_key(&p)) {
                     continue;
                 }
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -423,6 +615,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
                             .to_string()
                     }
                 });
+                let animation_kind = detect_animation_from_file(&p, format);
                 out.push(ScannedFile {
                     path: p.to_string_lossy().to_string(),
                     name,
@@ -430,6 +623,7 @@ fn scan_paths_sync(paths: Vec<String>) -> Vec<ScannedFile> {
                     size,
                     format,
                     thumb_key: String::new(),
+                    animation_kind,
                 });
             }
         }
@@ -479,8 +673,38 @@ pub fn clear_session_backups(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub fn dismiss_session_backups(state: State<'_, AppState>, paths: Vec<String>) {
+    state.dismiss_backups(&paths);
+}
+
+#[tauri::command]
+pub async fn restore_originals(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<Vec<RestoreResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut backups = state.backups.lock().map_err(|e| e.to_string())?;
+        let results: Vec<RestoreResult> = paths
+            .iter()
+            .map(|p| restore_entry_in_map(&mut backups, p))
+            .collect();
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("Restore task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn confirm_close_app(app: AppHandle, state: State<'_, AppState>) {
+    state.close_confirmed.store(true, Ordering::SeqCst);
+    state.clear_backups();
+    app.exit(0);
+}
+
+#[tauri::command]
 pub async fn compress_batch(
-    state: State<'_, AppState>,
+    app: AppHandle,
     batch_id: String,
     tasks: Vec<BatchTaskInput>,
     options: CompressOptions,
@@ -488,6 +712,7 @@ pub async fn compress_batch(
     threads: usize,
     on_event: Channel<BatchEvent>,
 ) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
         let mut map = state.active_batches.lock().map_err(|e| e.to_string())?;
@@ -503,17 +728,60 @@ pub async fn compress_batch(
         cpu_count.saturating_sub(1).max(1)
     };
 
-    // Prepare backups on overwrite mode before parallel processing
-    let mut prepared_sources: Vec<(BatchTaskInput, PathBuf)> = Vec::with_capacity(tasks.len());
+    let is_overwrite = output_config.mode == "overwrite";
+
+    // Prepare source paths & mandatory backups before parallel processing.
+    // Always prefer an existing in-session backup (even if the original was moved to Trash
+    // by a prior cross-format overwrite, or if the user switched back to non-overwrite mode).
+    let mut prepared_sources: Vec<(BatchTaskInput, Result<PathBuf, String>)> =
+        Vec::with_capacity(tasks.len());
+    let mut batch_source_keys: HashSet<String> = HashSet::with_capacity(tasks.len());
     for task in tasks {
         let orig = PathBuf::from(&task.path);
-        let read_path = if output_config.mode == "overwrite" && orig.exists() {
-            state.ensure_backup(&orig).unwrap_or(orig)
+        batch_source_keys.insert(normalize_path_key(&orig));
+        let read_result = if let Some(existing_bk) = state.get_existing_backup_path(&orig) {
+            Ok(existing_bk)
+        } else if is_overwrite {
+            state
+                .ensure_backup(&orig)
+                .map_err(|e| format!("Failed to back up original before overwrite: {e}"))
         } else {
-            orig
+            Ok(orig)
         };
-        prepared_sources.push((task, read_path));
+        prepared_sources.push((task, read_result));
     }
+
+    let known_task_outputs: HashMap<String, String> = if is_overwrite {
+        state
+            .backups
+            .lock()
+            .ok()
+            .map(|b| {
+                b.iter()
+                    .filter_map(|(k, e)| {
+                        e.current_output_path
+                            .as_ref()
+                            .map(|p| (k.clone(), normalize_path_key(p)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        state
+            .non_overwrite_outputs
+            .lock()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, p)| (k.clone(), normalize_path_key(p)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let allocator = Arc::new(OutputPathAllocator::new(
+        batch_source_keys,
+        known_task_outputs,
+    ));
 
     let batch_id_clone = batch_id.clone();
     let pool = rayon::ThreadPoolBuilder::new()
@@ -521,9 +789,11 @@ pub async fn compress_batch(
         .build()
         .map_err(|e| format!("Failed to initialize thread pool: {e}"))?;
 
-    let durable_write = output_config.mode == "overwrite";
+    let durable_write = is_overwrite;
     let thumbs = state.thumbs.clone();
+    let app_for_worker = app.clone();
     let join_handle = tauri::async_runtime::spawn_blocking(move || {
+        let app_state = app_for_worker.state::<AppState>();
         let next_idx = AtomicUsize::new(0);
         let worker_count = num_threads.min(prepared_sources.len().max(1));
         pool.install(|| {
@@ -532,7 +802,7 @@ pub async fn compress_batch(
                 if idx >= prepared_sources.len() {
                     break;
                 }
-                let (task, read_path) = &prepared_sources[idx];
+                let (task, read_result) = &prepared_sources[idx];
                 if cancel_flag.load(Ordering::Relaxed) {
                     let _ = on_event.send(BatchEvent::Cancelled {
                         id: task.id.clone(),
@@ -542,6 +812,16 @@ pub async fn compress_batch(
                 let _ = on_event.send(BatchEvent::Started {
                     id: task.id.clone(),
                 });
+                let read_path = match read_result {
+                    Ok(p) => p,
+                    Err(err_msg) => {
+                        let _ = on_event.send(BatchEvent::Failed {
+                            id: task.id.clone(),
+                            error: err_msg.clone(),
+                        });
+                        continue;
+                    }
+                };
                 let started = Instant::now();
                 let data = match fs::read(read_path) {
                     Ok(d) => d,
@@ -561,12 +841,21 @@ pub async fn compress_batch(
                     continue;
                 }
 
+                let mut task_opts = options.clone();
+                if let Some(fmt_override) = task.target_format_override {
+                    task_opts.target_format = fmt_override;
+                }
+                if task.skip_resize {
+                    task_opts.resize = ResizeOptions::default();
+                }
+
                 let orig_path = Path::new(&task.path);
+                let orig_key = normalize_path_key(orig_path);
                 let thumb_id = thumbs.lookup_id(orig_path);
                 let need_thumb = thumb_id.is_some_and(|id| !thumbs.has_cached(id));
                 let thumb_dim = need_thumb.then_some(THUMBNAIL_MAX_DIM);
-                match compress_bytes_with_thumbnail(&data, Some(&task.name), &options, thumb_dim) {
-                    Ok((outcome, thumb)) => {
+                match compress_bytes_with_thumbnail(&data, Some(&task.name), &task_opts, thumb_dim) {
+                    Ok((mut outcome, thumb)) => {
                         if let (Some(id), Some(tb)) = (thumb_id, thumb) {
                             thumbs.put_cached(
                                 id,
@@ -577,7 +866,7 @@ pub async fn compress_batch(
                             );
                         }
                         let custom_dir_path = output_config.custom_dir.as_deref().map(Path::new);
-                        let mut out_path = resolve_output_path(
+                        let candidate = resolve_output_path(
                             orig_path,
                             task.relative_path.as_deref(),
                             outcome.output_format,
@@ -585,27 +874,90 @@ pub async fn compress_batch(
                             custom_dir_path,
                             &output_config.suffix,
                         );
-                        if output_config.mode != "overwrite" && out_path == orig_path {
-                            out_path = make_unique_path(out_path);
-                        }
-
-                        if let Err(e) = write_atomic(&out_path, &outcome.bytes, durable_write) {
-                            let _ = on_event.send(BatchEvent::Failed {
-                                id: task.id.clone(),
-                                error: format!("Failed to write output file: {e}"),
-                            });
-                            continue;
-                        }
-
-                        if output_config.mode == "overwrite" && out_path != orig_path {
-                            let _ = fs::remove_file(orig_path);
-                        }
-
+                        let (out_path, renamed_collision) =
+                            allocator.allocate(orig_path, candidate, is_overwrite);
                         let output_name = out_path
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("output")
                             .to_string();
+                        if renamed_collision {
+                            append_note(
+                                &mut outcome.note,
+                                format!("Saved as {output_name} to avoid overwriting existing file"),
+                            );
+                        }
+
+                        let (was_previously_overwritten, prev_output_path) = app_state
+                            .backups
+                            .lock()
+                            .ok()
+                            .and_then(|b| {
+                                b.get(&orig_key)
+                                    .map(|e| (e.overwritten, e.current_output_path.clone()))
+                            })
+                            .unwrap_or((false, None));
+
+                        let same_as_orig = is_same_file_or_path(&out_path, orig_path);
+                        let skip_disk_write = is_overwrite
+                            && outcome.skipped_no_savings
+                            && same_as_orig
+                            && !was_previously_overwritten
+                            && orig_path.exists();
+
+                        if !skip_disk_write {
+                            if let Err(e) = write_atomic(&out_path, &outcome.bytes, durable_write) {
+                                let _ = on_event.send(BatchEvent::Failed {
+                                    id: task.id.clone(),
+                                    error: format!("Failed to write output file: {e}"),
+                                });
+                                continue;
+                            }
+                        }
+
+                        let can_restore = if is_overwrite {
+                            if !skip_disk_write {
+                                if let Some(prev) = prev_output_path {
+                                    if !is_same_file_or_path(&prev, &out_path)
+                                        && !is_same_file_or_path(&prev, orig_path)
+                                        && prev.exists()
+                                    {
+                                        let _ = fs::remove_file(&prev);
+                                    }
+                                }
+                                if !same_as_orig && orig_path.exists() {
+                                    remove_old_original_desktop(orig_path, &out_path);
+                                }
+                            }
+                            let is_pristine = skip_disk_write
+                                || (outcome.skipped_no_savings && same_as_orig);
+                            if let Ok(mut b) = app_state.backups.lock() {
+                                if let Some(entry) = b.get_mut(&orig_key) {
+                                    if is_pristine {
+                                        entry.overwritten = false;
+                                        entry.restored = false;
+                                        entry.current_output_path = None;
+                                        entry.has_attention = false;
+                                    } else {
+                                        entry.overwritten = true;
+                                        entry.restored = false;
+                                        entry.current_output_path = Some(out_path.clone());
+                                        entry.has_attention = outcome.note.is_some();
+                                    }
+                                }
+                            }
+                            !is_pristine
+                        } else {
+                            if let Ok(mut n) = app_state.non_overwrite_outputs.lock() {
+                                n.insert(orig_key.clone(), out_path.clone());
+                            }
+                            app_state
+                                .backups
+                                .lock()
+                                .ok()
+                                .and_then(|b| b.get(&orig_key).map(|e| e.overwritten && !e.restored))
+                                .unwrap_or(false)
+                        };
 
                         let _ = on_event.send(BatchEvent::Completed {
                             id: task.id.clone(),
@@ -619,6 +971,7 @@ pub async fn compress_batch(
                             output_height: outcome.output_height,
                             elapsed_ms: started.elapsed().as_millis() as u64,
                             skipped_no_savings: outcome.skipped_no_savings,
+                            can_restore,
                             note: outcome.note,
                         });
                     }
@@ -732,11 +1085,7 @@ pub async fn read_preview_data(
 ) -> Result<PreviewResponse, String> {
     let orig = PathBuf::from(&original_path);
     let actual_orig = state
-        .backups
-        .lock()
-        .ok()
-        .and_then(|b| b.get(&orig).cloned())
-        .filter(|p| p.exists())
+        .get_existing_backup_path(&orig)
         .unwrap_or(orig);
     let out = PathBuf::from(&output_path);
     tauri::async_runtime::spawn_blocking(move || {
@@ -839,5 +1188,88 @@ mod tests {
         assert_eq!(drained, vec!["/tmp/a.png", "/tmp/b.jpg"]);
         assert!(state.take_open_paths_and_mark_ready().is_empty());
         assert!(state.push_open_paths(vec!["/tmp/c.webp".into()]));
+    }
+
+    #[test]
+    fn backup_persists_after_original_removed_and_restores_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let orig = dir.path().join("anim.gif");
+        let converted = dir.path().join("anim.jpg");
+        let original_bytes = b"GIF89a-original-bytes".to_vec();
+        fs::write(&orig, &original_bytes).unwrap();
+
+        let state = AppState::new();
+        let bk = state.ensure_backup(&orig).unwrap();
+        assert!(bk.exists());
+
+        // Simulate cross-format overwrite: write converted jpg & remove original gif
+        fs::write(&converted, b"fake-jpeg").unwrap();
+        fs::remove_file(&orig).unwrap();
+
+        // Lookup must succeed even when orig.exists() == false
+        assert_eq!(state.get_existing_backup_path(&orig), Some(bk.clone()));
+
+        // Mark overwritten with attention notice
+        let key = normalize_path_key(&orig);
+        {
+            let mut map = state.backups.lock().unwrap();
+            let entry = map.get_mut(&key).unwrap();
+            entry.overwritten = true;
+            entry.current_output_path = Some(converted.clone());
+            entry.has_attention = true;
+        }
+        assert_eq!(state.unresolved_attention_backup_count(), 1);
+
+        // Restore must write exact original bytes back, remove converted jpg, and keep backup
+        let res = {
+            let mut map = state.backups.lock().unwrap();
+            restore_entry_in_map(&mut map, &orig.to_string_lossy())
+        };
+        assert!(res.ok);
+        assert_eq!(fs::read(&orig).unwrap(), original_bytes);
+        assert!(!converted.exists(), "converted output should be removed on restore");
+        assert!(bk.exists(), "session backup must stay available for future recompress");
+        assert_eq!(state.unresolved_attention_backup_count(), 0);
+    }
+
+    #[test]
+    fn dismiss_session_backups_clears_attention_and_avoids_filename_collision() {
+        let dir = TempDir::new().unwrap();
+        let d1 = dir.path().join("dir1");
+        let d2 = dir.path().join("dir2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let p1 = d1.join("photo.png");
+        let p2 = d2.join("photo.png");
+        fs::write(&p1, b"photo-one").unwrap();
+        fs::write(&p2, b"photo-two").unwrap();
+
+        let state = AppState::new();
+        let bk1 = state.ensure_backup(&p1).unwrap();
+        {
+            let mut map = state.backups.lock().unwrap();
+            let key1 = normalize_path_key(&p1);
+            let entry = map.get_mut(&key1).unwrap();
+            entry.overwritten = true;
+            entry.has_attention = true;
+        }
+        assert_eq!(state.unresolved_attention_backup_count(), 1);
+
+        let bk2 = state.ensure_backup(&p2).unwrap();
+        assert_ne!(bk1, bk2);
+
+        state.dismiss_backups(&[p1.to_string_lossy().to_string()]);
+        assert_eq!(state.unresolved_attention_backup_count(), 0);
+        assert!(state.get_existing_backup_path(&p1).is_none());
+        assert!(!bk1.exists(), "dismissed backup file should be deleted when idle");
+        assert!(bk2.exists(), "unrelated backup must remain intact");
+
+        // Re-backing up p1 must use monotonic backup_seq and never collide with bk2
+        let bk1_new = state.ensure_backup(&p1).unwrap();
+        assert_ne!(bk1_new, bk2);
+        assert!(bk1_new.exists());
+        assert!(bk2.exists());
+        assert_eq!(fs::read(&bk1_new).unwrap(), b"photo-one");
+        assert_eq!(fs::read(&bk2).unwrap(), b"photo-two");
     }
 }

@@ -97,13 +97,16 @@ export interface PlatformCapabilities {
   supportsDirectoryPicker: boolean;
 }
 
+export type AnimationKind = 'gif' | 'webp' | 'apng' | 'avif' | 'heifSequence';
+
 export type TaskStatus =
   | 'pending'
   | 'processing'
   | 'done'
   | 'skipped'
   | 'error'
-  | 'cancelled';
+  | 'cancelled'
+  | 'restored';
 
 export interface ImageTask {
   id: string;
@@ -113,6 +116,8 @@ export interface ImageTask {
   file?: File; // Web File object
   originalSize: number;
   inputFormat: ImageFormat;
+  animationKind?: AnimationKind;
+  canRestore?: boolean;
   status: TaskStatus;
   outputSize?: number;
   outputFormat?: ImageFormat;
@@ -127,6 +132,19 @@ export interface ImageTask {
   note?: string;
   error?: string;
   thumbnailUrl?: string;
+}
+
+export interface BatchTaskOverride {
+  targetFormatOverride?: TargetFormat;
+  skipResize?: boolean;
+}
+
+export interface RestoreResult {
+  originalPath: string;
+  ok: boolean;
+  restoredPath?: string | null;
+  removedOutputPath?: string | null;
+  error?: string | null;
 }
 
 export interface EngineCompressOptions {

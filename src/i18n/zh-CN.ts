@@ -38,6 +38,15 @@ export const zhCN: TranslationDict = {
     showFailed: (count: number) => `${count} 项失败 · 筛选`,
     showAll: '显示全部',
     emptyFiltered: '当前筛选下没有记录。',
+    select: '选择',
+    doneSelecting: '完成',
+    selectAllInView: '全选当前视图',
+    selectedCount: (total: number, inView: number) =>
+      inView !== total ? `已选 ${total} 项（当前视图 ${inView} 项）` : `已选 ${total} 项`,
+    restoreSelected: (count: number) => `恢复原文件 (${count})`,
+    recompressSelected: (count: number) => `重新压缩 (${count})`,
+    removeSelected: (count: number) => `移除 (${count})`,
+    clearSelection: '清空已选',
   },
   summary: {
     completed: (done: number, total: number) => `已完成 ${done} / ${total} 张`,
@@ -59,10 +68,12 @@ export const zhCN: TranslationDict = {
     cancelled: '已取消',
     optimal: '已是最优',
     failed: '失败',
+    restored: '已恢复',
     compare: '前后对比',
     reveal: '在文件夹中显示',
     download: '下载',
     recompress: '再次压缩',
+    restore: '恢复原文件',
     remove: '移除',
   },
   controls: {
@@ -91,8 +102,9 @@ export const zhCN: TranslationDict = {
     clickToChooseDir: '点击选择输出目录',
     suffix: '后缀',
     suffixExample: (name: string) => `示例：${name}`,
-    overwriteWarn: '原子替换原文件（会话内保留原图备份）',
-    overwriteWarnTitle: '原子替换原文件，本会话内保留原图备份供「再次压缩」',
+    overwriteWarn: '原子替换（会话内可恢复，跨格式旧文件移入废纸篓/回收站）',
+    overwriteWarnTitle:
+      '原子替换原文件，本会话内保留原图备份供「恢复原文件」与「再次压缩」；跨格式转换时旧文件会移入废纸篓/回收站',
     heicDisabledDesktop: '当前平台未内置 HEIC 编码器，macOS 原生支持',
     heicDisabledWeb: '网页版暂不支持输出 HEIC，请下载桌面端或选择 WebP / AVIF',
     webDownload: '浏览器下载 / 打包 ZIP',
@@ -173,15 +185,53 @@ export const zhCN: TranslationDict = {
     zoomIn: '放大',
     zoomOut: '缩小',
     panHint: '拖动平移 · 拖动分割线对比',
+    restoreOriginal: '恢复原文件',
+  },
+  animatedModal: {
+    title: (count: number) =>
+      count === 1 ? '检测到动图文件' : `检测到 ${count} 个动图文件`,
+    description: '当前输出参数会丢失动画，仅保留以下动图的第一帧：',
+    overwriteWarning:
+      '当前已开启「覆盖原文件」——原文件将被替换（会话内可随时恢复，跨格式旧文件会移入废纸篓/回收站）。',
+    moreFiles: (count: number) => `以及另外 ${count} 个动图文件`,
+    keepFormat: '保持动图原格式（推荐）',
+    keepFormatDesc:
+      '动图保留原本格式（GIF 保留动画压缩；其他动图保持原样不动）。',
+    skipAnimated: '跳过这些动图',
+    skipAnimatedDesc: '不处理这些动图，仅压缩其余静态图片。',
+    convertFirstFrame: '仍转为静态首帧',
+    convertFirstFrameDesc: '按当前参数仅取第一帧转换或缩放（其余帧会丢失）。',
+    cancel: '取消',
+  },
+  riskConfirmModal: {
+    titleClose: '尚有未处理的「需关注」覆盖文件',
+    titleClear: '确认清空未处理的覆盖备份？',
+    titleClearCompleted: '确认清空含未处理提示的已完成项？',
+    description: (count: number) =>
+      `还有 ${count} 项已覆盖的文件存在告警或转换提示且尚未恢复，继续操作将清理会话内原图备份。`,
+    reviewAttention: '返回查看「需关注」',
+    closeAnyway: '仍要关闭',
+    clearAnyway: '仍要清空',
   },
   errors: {
     updateManifestMissing: '未找到可用更新清单（可能尚未发布正式版本）',
     updateNetwork: '网络连接失败，请检查网络或代理设置后重试',
     missingFileData: '缺少原始文件数据',
     workerError: 'Worker 执行异常',
+    directoryWriteFailed: (err: string) => `写入文件夹失败：${err}`,
   },
   notes: {
     svgRasterized: (fmt: string) => `SVG 已栅格化为 ${fmt}`,
     gifFirstFrame: (fmt: string) => `GIF 动图已取首帧转为 ${fmt}`,
+    animatedKeptUnchanged: (label: string) =>
+      `${label} 已保持原样（暂不支持重编码动画）`,
+    animatedFirstFrame: (label: string, fmt: string) =>
+      `${label} 已取首帧转为 ${fmt}`,
+    animatedResizedFirstFrame: (label: string) =>
+      `${label} 缩放时仅保留首帧`,
+    transparencyFlattened: '透明通道转为 JPG 已以白底填充',
+    savedAsUnique: (name: string) =>
+      `为避免覆盖已有文件，已另存为 ${name}`,
+    animatedSkipped: '已跳过动图（保留原文件）',
   },
 };

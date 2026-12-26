@@ -7,8 +7,19 @@ pub mod exif;
 pub mod metadata;
 pub mod resize;
 
-pub use detect::detect_format;
+pub use detect::{detect_animation, detect_format, is_gif_animated_reader, AnimationKind};
 pub use metadata::EncodeMetadata;
+
+fn append_note(slot: &mut Option<String>, msg: impl Into<String>) {
+    let text = msg.into();
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(&text);
+        }
+        _ => *slot = Some(text),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ZippixError {
@@ -440,6 +451,10 @@ pub fn compress_rgba_with_meta(
     let output_format = opts.target_format.resolve(input_format);
 
     let bytes = encode_for_mode(&resized, output_format, opts.mode, meta)?;
+    let mut note = None;
+    if output_format == ImageFormat::Jpeg && resized.has_transparency() {
+        append_note(&mut note, "Transparency flattened onto white for JPG");
+    }
     Ok(CompressOutcome {
         bytes,
         input_format,
@@ -449,7 +464,7 @@ pub fn compress_rgba_with_meta(
         output_width: resized.width,
         output_height: resized.height,
         skipped_no_savings: false,
-        note: None,
+        note,
     })
 }
 
@@ -482,6 +497,72 @@ fn compress_bytes_inner(
     let input_format =
         detect_format(input, file_name_hint).ok_or(ZippixError::UnsupportedFormat)?;
     let output_format = opts.target_format.resolve(input_format);
+    let anim_kind = detect_animation(input, input_format);
+
+    // Non-GIF animated images (WebP / APNG / AVIF / HEIF sequence):
+    // never silently flatten animation when keeping original format without resizing.
+    if let Some(kind) = anim_kind {
+        if kind != AnimationKind::Gif && output_format == input_format && !opts.resize.is_active() {
+            if let CompressionMode::TargetSize { max_bytes } = opts.mode {
+                if (input.len() as u64) > max_bytes {
+                    return Err(ZippixError::CannotReachTargetSize {
+                        smallest_bytes: input.len() as u64,
+                        target_bytes: max_bytes,
+                    });
+                }
+            }
+            let (orig_w, orig_h) = match input_format {
+                ImageFormat::Png => codecs::png::dimensions(input).unwrap_or((0, 0)),
+                ImageFormat::Webp => image_webp::WebPDecoder::new(std::io::Cursor::new(input))
+                    .map(|d| d.dimensions())
+                    .unwrap_or((0, 0)),
+                _ => (0, 0),
+            };
+            let thumbnail = thumb_max_dim.and_then(|dim| {
+                if input_format != ImageFormat::Heic
+                    && input_format != ImageFormat::Avif
+                    && input.len() <= 32 * 1024
+                {
+                    Some(ThumbnailBytes {
+                        bytes: input.to_vec(),
+                        mime: input_format.mime_type(),
+                    })
+                } else {
+                    decode_with_icc_for_format(input, input_format, None)
+                        .ok()
+                        .and_then(|(img, _)| make_thumbnail_jpeg_from_decoded(&img, dim).ok())
+                        .map(|bytes| ThumbnailBytes {
+                            bytes,
+                            mime: "image/jpeg",
+                        })
+                }
+            });
+            let (final_w, final_h) = if orig_w == 0 || orig_h == 0 {
+                decode_with_icc_for_format(input, input_format, None)
+                    .map(|(img, _)| (img.width, img.height))
+                    .unwrap_or((0, 0))
+            } else {
+                (orig_w, orig_h)
+            };
+            return Ok((
+                CompressOutcome {
+                    bytes: input.to_vec(),
+                    input_format,
+                    output_format,
+                    original_width: final_w,
+                    original_height: final_h,
+                    output_width: final_w,
+                    output_height: final_h,
+                    skipped_no_savings: true,
+                    note: Some(format!(
+                        "{} kept unchanged (animation re-encoding unsupported)",
+                        kind.display_label()
+                    )),
+                },
+                thumbnail,
+            ));
+        }
+    }
 
     // Special path: SVG -> SVG vector optimization
     if input_format == ImageFormat::Svg && output_format == ImageFormat::Svg {
@@ -562,6 +643,10 @@ fn compress_bytes_inner(
         let orig_dims = codecs::svg::svg_dimensions(input).unwrap_or((base.width, base.height));
         let resized = resize::resize_image(&base, &opts.resize)?;
         let bytes = encode_for_mode(&resized, output_format, opts.mode, &EncodeMetadata::default())?;
+        let mut note = Some(format!("SVG rasterized to {}", output_format.display_name()));
+        if output_format == ImageFormat::Jpeg && resized.has_transparency() {
+            append_note(&mut note, "Transparency flattened onto white for JPG");
+        }
         return Ok((
             CompressOutcome {
                 bytes,
@@ -572,7 +657,7 @@ fn compress_bytes_inner(
                 output_width: resized.width,
                 output_height: resized.height,
                 skipped_no_savings: false,
-                note: Some(format!("SVG rasterized to {}", output_format.display_name())),
+                note,
             },
             thumbnail,
         ));
@@ -586,9 +671,10 @@ fn compress_bytes_inner(
     };
 
     // Fast path: PNG strength 0 without resize -> lossless oxipng directly on original bytes
-    // Skip fast path when Orientation != 1 (must rotate pixels & normalize) or (preserve_exif && !preserve_icc)
+    // Skip fast path for APNG (oxipng strips animation chunks), Orientation != 1, or (preserve_exif && !preserve_icc)
     let can_use_png_fast_path = input_format == ImageFormat::Png
         && output_format == ImageFormat::Png
+        && anim_kind != Some(AnimationKind::Apng)
         && !opts.resize.is_active()
         && matches!(opts.mode, CompressionMode::Strength { value: 0 })
         && input_orientation == 1
@@ -651,6 +737,38 @@ fn compress_bytes_inner(
     let resized = resize::resize_image_cow(&decoded, &opts.resize)?;
     let no_resize = orig_w == resized.width && orig_h == resized.height;
 
+    // Non-GIF animated images when resize was configured but resulted in identical dimensions:
+    // keep original bytes untouched and emit the unsupported re-encoding notice.
+    if let Some(kind) = anim_kind {
+        if kind != AnimationKind::Gif && output_format == input_format && no_resize {
+            if let CompressionMode::TargetSize { max_bytes } = opts.mode {
+                if (input.len() as u64) > max_bytes {
+                    return Err(ZippixError::CannotReachTargetSize {
+                        smallest_bytes: input.len() as u64,
+                        target_bytes: max_bytes,
+                    });
+                }
+            }
+            return Ok((
+                CompressOutcome {
+                    bytes: input.to_vec(),
+                    input_format,
+                    output_format,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    output_width: orig_w,
+                    output_height: orig_h,
+                    skipped_no_savings: true,
+                    note: Some(format!(
+                        "{} kept unchanged (animation re-encoding unsupported)",
+                        kind.display_label()
+                    )),
+                },
+                thumbnail,
+            ));
+        }
+    }
+
     // Fast-skip target-size compression when original already satisfies max_bytes untouched
     if let CompressionMode::TargetSize { max_bytes } = opts.mode {
         if output_format == input_format
@@ -689,11 +807,25 @@ fn compress_bytes_inner(
     };
 
     let mut note = None;
-    if input_format == ImageFormat::Gif && output_format != ImageFormat::Gif {
-        note = Some(format!(
-            "GIF first frame converted to {}",
-            output_format.display_name()
-        ));
+    if let Some(kind) = anim_kind {
+        if output_format != input_format {
+            append_note(
+                &mut note,
+                format!(
+                    "{} first frame converted to {}",
+                    kind.display_label(),
+                    output_format.display_name()
+                ),
+            );
+        } else if kind != AnimationKind::Gif && !no_resize {
+            append_note(
+                &mut note,
+                format!("{} resized to first frame only", kind.display_label()),
+            );
+        }
+    }
+    if output_format == ImageFormat::Jpeg && resized.has_transparency() {
+        append_note(&mut note, "Transparency flattened onto white for JPG");
     }
 
     let encoded = encode_for_mode(&resized, output_format, opts.mode, &meta)?;

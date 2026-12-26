@@ -1,6 +1,8 @@
 import { zip } from 'fflate';
 import type {
+  AnimationKind,
   AppSettings,
+  BatchTaskOverride,
   EngineCompressOptions,
   ImageFormat,
   ImageTask,
@@ -173,6 +175,168 @@ export function scanWebFiles(files: FileList | File[]): ScannedWebFile[] {
   return out;
 }
 
+function isGifBytesAnimated(bytes: Uint8Array): boolean {
+  if (bytes.length < 13) return false;
+  const hdr = String.fromCharCode(...bytes.subarray(0, 6));
+  if (hdr !== 'GIF87a' && hdr !== 'GIF89a') return false;
+  let pos = 13;
+  if ((bytes[10] & 0x80) !== 0) {
+    pos += (1 << ((bytes[10] & 0x07) + 1)) * 3;
+  }
+  const skipSubBlocks = (): boolean => {
+    while (pos < bytes.length) {
+      const len = bytes[pos++];
+      if (len === 0) return true;
+      pos += len;
+    }
+    return false;
+  };
+  let frames = 0;
+  while (pos < bytes.length) {
+    const tag = bytes[pos++];
+    if (tag === 0x2c) {
+      frames += 1;
+      if (frames >= 2) return true;
+      if (pos + 9 > bytes.length) return false;
+      const packed = bytes[pos + 8];
+      pos += 9;
+      if ((packed & 0x80) !== 0) {
+        pos += (1 << ((packed & 0x07) + 1)) * 3;
+      }
+      if (pos >= bytes.length) return false;
+      pos += 1; // LZW min code size
+      if (!skipSubBlocks()) return false;
+    } else if (tag === 0x21) {
+      if (pos >= bytes.length) return false;
+      pos += 1; // ext label
+      if (!skipSubBlocks()) return false;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function isWebpBytesAnimated(bytes: Uint8Array): boolean {
+  if (bytes.length < 12) return false;
+  if (
+    String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'RIFF' ||
+    String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) !== 'WEBP'
+  ) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let off = 12;
+  while (off + 8 <= bytes.length) {
+    const tag = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+    const len = view.getUint32(off + 4, true);
+    const start = off + 8;
+    if (tag === 'VP8X' && start < bytes.length && (bytes[start] & (1 << 1)) !== 0) {
+      return true;
+    }
+    if (tag === 'ANIM' || tag === 'ANMF') return true;
+    const next = start + len + (len & 1);
+    if (next <= off) break;
+    off = next;
+  }
+  return false;
+}
+
+const MAX_PNG_CHUNKS = 4096;
+
+async function isPngFileAnimated(file: File): Promise<boolean> {
+  if (file.size < 8) return false;
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const prefix = new Uint8Array(
+    await file.slice(0, Math.min(file.size, 65536)).arrayBuffer()
+  );
+  if (prefix.length < 8) return false;
+  for (let i = 0; i < 8; i++) if (prefix[i] !== sig[i]) return false;
+
+  const prefixView = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+  let off = 8;
+  for (let i = 0; i < MAX_PNG_CHUNKS && off + 8 <= file.size; i++) {
+    let len: number;
+    let tag: string;
+    if (off + 8 <= prefix.length) {
+      len = prefixView.getUint32(off, false);
+      tag = String.fromCharCode(
+        prefix[off + 4],
+        prefix[off + 5],
+        prefix[off + 6],
+        prefix[off + 7]
+      );
+    } else {
+      const hdr = new Uint8Array(await file.slice(off, off + 8).arrayBuffer());
+      if (hdr.length < 8) return false;
+      const hdrView = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+      len = hdrView.getUint32(0, false);
+      tag = String.fromCharCode(hdr[4], hdr[5], hdr[6], hdr[7]);
+    }
+    const start = off + 8;
+    if (tag === 'acTL' && len === 8) {
+      if (start + 4 > file.size) return false;
+      if (start + 4 <= prefix.length) {
+        return prefixView.getUint32(start, false) > 1;
+      }
+      const framesBuf = new Uint8Array(await file.slice(start, start + 4).arrayBuffer());
+      if (framesBuf.length < 4) return false;
+      const framesView = new DataView(
+        framesBuf.buffer,
+        framesBuf.byteOffset,
+        framesBuf.byteLength
+      );
+      return framesView.getUint32(0, false) > 1;
+    }
+    if (tag === 'IDAT' || tag === 'IEND') return false;
+    const next = start + len + 4;
+    if (next <= off || next >= file.size) break;
+    off = next;
+  }
+  return false;
+}
+
+function ftypHasAnyBrand(bytes: Uint8Array, targets: string[]): boolean {
+  if (bytes.length < 12) return false;
+  if (String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) !== 'ftyp') return false;
+  const major = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+  if (targets.includes(major)) return true;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const boxLen = view.getUint32(0, false);
+  const end = boxLen === 0 ? bytes.length : Math.min(boxLen, bytes.length);
+  for (let i = 16; i + 4 <= end; i += 4) {
+    const brand = String.fromCharCode(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+    if (targets.includes(brand)) return true;
+  }
+  return false;
+}
+
+export async function detectWebFileAnimation(
+  file: File,
+  format: ImageFormat
+): Promise<AnimationKind | null> {
+  if (format === 'jpeg' || format === 'svg') return null;
+  try {
+    if (format === 'gif') {
+      const slice = file.size > 4 * 1024 * 1024 ? file.slice(0, 4 * 1024 * 1024) : file;
+      const bytes = new Uint8Array(await slice.arrayBuffer());
+      return isGifBytesAnimated(bytes) ? 'gif' : null;
+    }
+    if (format === 'png') {
+      return (await isPngFileAnimated(file)) ? 'apng' : null;
+    }
+    const prefix = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
+    if (format === 'webp') return isWebpBytesAnimated(prefix) ? 'webp' : null;
+    if (format === 'avif') return ftypHasAnyBrand(prefix, ['avis']) ? 'avif' : null;
+    if (format === 'heic') {
+      return ftypHasAnyBrand(prefix, ['msf1', 'hevs', 'hevm']) ? 'heifSequence' : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export interface WebBatchCallbacks {
   onStarted: (id: string) => void;
   onCompleted: (
@@ -228,7 +392,8 @@ class WebWorkerPool {
     options: EngineCompressOptions,
     suffix: string,
     maxWorkers: number,
-    callbacks: WebBatchCallbacks
+    callbacks: WebBatchCallbacks,
+    taskOverrides?: Map<string, BatchTaskOverride>
   ): Promise<void> {
     this.cancelled = false;
     const poolSize = Math.max(1, Math.min(maxWorkers, tasks.length, 6));
@@ -304,11 +469,14 @@ class WebWorkerPool {
               }
               return;
             }
+            const ov = taskOverrides?.get(task.id);
             const req: WorkerRequest = {
               id: task.id,
               fileName: task.name,
               buffer,
               options,
+              targetFormatOverride: ov?.targetFormatOverride,
+              skipResize: ov?.skipResize,
             };
             worker.postMessage(req, [buffer]);
           })
@@ -434,7 +602,7 @@ function extractParentDirs(relativePath?: string): string[] {
 
 export async function downloadAllAsZip(tasks: ImageTask[]): Promise<void> {
   const files: Record<string, Uint8Array> = {};
-  const used = new Map<string, number>();
+  const usedLower = new Set<string>();
 
   for (const t of tasks) {
     if (!t.outputBytes || (t.status !== 'done' && t.status !== 'skipped')) continue;
@@ -442,16 +610,21 @@ export async function downloadAllAsZip(tasks: ImageTask[]): Promise<void> {
     const dirs = extractParentDirs(t.relativePath);
     const rawZipPath = dirs.length > 0 ? `${dirs.join('/')}/${baseName}` : baseName;
     let zipPath = rawZipPath;
-    const count = used.get(rawZipPath) ?? 0;
-    if (count > 0) {
+    if (usedLower.has(zipPath.toLowerCase())) {
       const dot = rawZipPath.lastIndexOf('.');
       const slash = rawZipPath.lastIndexOf('/');
-      zipPath =
-        dot > slash
-          ? `${rawZipPath.slice(0, dot)} (${count})${rawZipPath.slice(dot)}`
-          : `${rawZipPath} (${count})`;
+      const hasExt = dot > slash;
+      const prefix = hasExt ? rawZipPath.slice(0, dot) : rawZipPath;
+      const ext = hasExt ? rawZipPath.slice(dot) : '';
+      for (let idx = 1; idx < 100_000; idx++) {
+        const candidate = `${prefix} (${idx})${ext}`;
+        if (!usedLower.has(candidate.toLowerCase())) {
+          zipPath = candidate;
+          break;
+        }
+      }
     }
-    used.set(rawZipPath, count + 1);
+    usedLower.add(zipPath.toLowerCase());
     files[zipPath] = t.outputBytes;
   }
 

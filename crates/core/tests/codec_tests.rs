@@ -1009,3 +1009,225 @@ fn jpeg_scaled_thumbnail_decode_uses_reduced_idct() {
         dec.height
     );
 }
+
+fn make_apng_bytes(num_frames: u32) -> Vec<u8> {
+    let raw = encode_raw_png(&make_gradient_rgba(16, 16, true));
+    // Insert an acTL chunk right after IHDR (signature 8 + IHDR 4+4+13+4 = 33 bytes)
+    let mut out = Vec::with_capacity(raw.len() + 20);
+    out.extend_from_slice(&raw[..33]);
+    let mut payload = [0u8; 8];
+    payload[0..4].copy_from_slice(&num_frames.to_be_bytes());
+    payload[4..8].copy_from_slice(&0u32.to_be_bytes()); // infinite loop
+    out.extend_from_slice(&8u32.to_be_bytes());
+    out.extend_from_slice(b"acTL");
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC (ignored by header scanner)
+    out.extend_from_slice(&raw[33..]);
+    out
+}
+
+fn make_ftyp_bytes(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
+    let box_len = (16 + compatible.len() * 4) as u32;
+    let mut out = Vec::with_capacity(box_len as usize);
+    out.extend_from_slice(&box_len.to_be_bytes());
+    out.extend_from_slice(b"ftyp");
+    out.extend_from_slice(major);
+    out.extend_from_slice(&0u32.to_be_bytes()); // minor version
+    for brand in compatible {
+        out.extend_from_slice(*brand);
+    }
+    out
+}
+
+#[test]
+fn detect_animation_covers_all_supported_formats() {
+    use zippix_core::{detect_animation, AnimationKind};
+
+    // GIF: multi-frame vs single-frame
+    let anim_gif = make_animated_gif(16, 16);
+    assert_eq!(detect_animation(&anim_gif, ImageFormat::Gif), Some(AnimationKind::Gif));
+    let static_gif = zippix_core::codecs::gif::encode_single_frame(
+        &make_gradient_rgba(16, 16, false),
+        2,
+    )
+    .unwrap();
+    assert_eq!(detect_animation(&static_gif, ImageFormat::Gif), None);
+
+    // WebP: animated (VP8X animation bit + ANIM) vs static
+    let mut anim_webp = Vec::new();
+    anim_webp.extend_from_slice(b"RIFF");
+    anim_webp.extend_from_slice(&34u32.to_le_bytes());
+    anim_webp.extend_from_slice(b"WEBP");
+    anim_webp.extend_from_slice(b"VP8X");
+    anim_webp.extend_from_slice(&10u32.to_le_bytes());
+    anim_webp.extend_from_slice(&[0b0000_0010, 0, 0, 0, 15, 0, 0, 15, 0, 0]);
+    anim_webp.extend_from_slice(b"ANIM");
+    anim_webp.extend_from_slice(&6u32.to_le_bytes());
+    anim_webp.extend_from_slice(&[0u8; 6]);
+    assert_eq!(detect_animation(&anim_webp, ImageFormat::Webp), Some(AnimationKind::Webp));
+
+    let static_webp = zippix_core::codecs::webp::encode_lossless(
+        &make_gradient_rgba(16, 16, false),
+    )
+    .unwrap();
+    assert_eq!(detect_animation(&static_webp, ImageFormat::Webp), None);
+
+    // APNG vs static PNG
+    let apng = make_apng_bytes(3);
+    assert_eq!(detect_animation(&apng, ImageFormat::Png), Some(AnimationKind::Apng));
+    let static_png = encode_raw_png(&make_gradient_rgba(16, 16, true));
+    assert_eq!(detect_animation(&static_png, ImageFormat::Png), None);
+
+    // AVIF sequence vs static
+    let avis = make_ftyp_bytes(b"avis", &[b"avif"]);
+    assert_eq!(detect_animation(&avis, ImageFormat::Avif), Some(AnimationKind::Avif));
+    let static_avif = make_ftyp_bytes(b"avif", &[b"mif1"]);
+    assert_eq!(detect_animation(&static_avif, ImageFormat::Avif), None);
+
+    // HEIF sequence vs static
+    let hevs = make_ftyp_bytes(b"heic", &[b"msf1"]);
+    assert_eq!(
+        detect_animation(&hevs, ImageFormat::Heic),
+        Some(AnimationKind::HeifSequence)
+    );
+    let static_heic = make_ftyp_bytes(b"heic", &[b"mif1"]);
+    assert_eq!(detect_animation(&static_heic, ImageFormat::Heic), None);
+}
+
+#[test]
+fn apng_kept_unchanged_and_transparent_jpg_emits_notes() {
+    let apng = make_apng_bytes(3);
+
+    // 1. Keeping original format without resize preserves exact APNG bytes and emits warning note
+    let kept = compress_bytes(&apng, Some("anim.png"), &CompressOptions::default()).unwrap();
+    assert!(kept.skipped_no_savings);
+    assert_eq!(kept.bytes, apng);
+    assert!(
+        kept.note
+            .as_deref()
+            .is_some_and(|n| n.contains("APNG kept unchanged")),
+        "unexpected note: {:?}",
+        kept.note
+    );
+
+    // 2. Converting APNG with alpha to JPG emits BOTH animation loss & transparency notes
+    let jpg_from_apng = compress_bytes(
+        &apng,
+        Some("anim.png"),
+        &CompressOptions {
+            target_format: TargetFormat::Jpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let note = jpg_from_apng.note.unwrap_or_default();
+    assert!(note.contains("APNG first frame converted to JPG"), "note={note}");
+    assert!(note.contains("Transparency flattened onto white for JPG"), "note={note}");
+
+    // 3. Static transparent PNG -> JPG emits transparency note
+    let raw_alpha_png = encode_raw_png(&make_gradient_rgba(32, 32, true));
+    let jpg_from_png = compress_bytes(
+        &raw_alpha_png,
+        Some("alpha.png"),
+        &CompressOptions {
+            target_format: TargetFormat::Jpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        jpg_from_png.note.as_deref(),
+        Some("Transparency flattened onto white for JPG")
+    );
+}
+
+#[test]
+fn svg_optimizer_does_not_duplicate_xmlns_on_children() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><g><path d="M0 0L10 10"/></g></svg>"#;
+    let out = zippix_core::codecs::svg::optimize_svg(svg, 3).unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    let count = text.matches("xmlns=").count();
+    assert_eq!(count, 1, "xmlns should only appear once on root: {text}");
+}
+
+#[test]
+fn gif_encode_rejects_dimensions_over_u16_max() {
+    let oversized = DecodedImage {
+        width: 70_000,
+        height: 1,
+        rgba: vec![0u8; 4],
+    };
+    let res = zippix_core::codecs::gif::encode_single_frame(&oversized, 2);
+    assert!(matches!(res, Err(ZippixError::Encode(_))));
+}
+
+#[test]
+fn apng_same_size_resize_preserves_animation_and_downscale_warns() {
+    let apng = make_apng_bytes(3);
+
+    // Resize configured with identical 16x16 dimensions must keep exact APNG bytes and warn
+    let same_size = compress_bytes(
+        &apng,
+        Some("anim.png"),
+        &CompressOptions {
+            target_format: TargetFormat::Original,
+            resize: ResizeOptions {
+                width: Some(16),
+                height: Some(16),
+                keep_aspect_ratio: true,
+                mode: ResizeMode::Contain,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(same_size.skipped_no_savings);
+    assert_eq!(same_size.bytes, apng);
+    assert!(
+        same_size
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("APNG kept unchanged")),
+        "unexpected note: {:?}",
+        same_size.note
+    );
+
+    // Actual downscale drops animation and emits resize warning note
+    let downscaled = compress_bytes(
+        &apng,
+        Some("anim.png"),
+        &CompressOptions {
+            target_format: TargetFormat::Original,
+            resize: ResizeOptions {
+                width: Some(8),
+                height: None,
+                keep_aspect_ratio: true,
+                mode: ResizeMode::Contain,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(downscaled.output_width, 8);
+    assert!(
+        downscaled
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("APNG resized to first frame only")),
+        "unexpected note: {:?}",
+        downscaled.note
+    );
+}
+
+#[test]
+fn gif_decode_first_frame_rejects_oversized_canvas() {
+    // Minimal GIF89a header declaring a 20000x20000 canvas (~1.6 GiB > 512 MiB limit)
+    let mut bad_gif = Vec::new();
+    bad_gif.extend_from_slice(b"GIF89a");
+    bad_gif.extend_from_slice(&20_000u16.to_le_bytes());
+    bad_gif.extend_from_slice(&20_000u16.to_le_bytes());
+    bad_gif.extend_from_slice(&[0x00, 0x00, 0x00]); // packed, bg, aspect
+    bad_gif.push(0x3B); // trailer
+    let res = zippix_core::codecs::gif::decode_first_frame(&bad_gif);
+    assert!(matches!(res, Err(ZippixError::Decode(_))), "got {res:?}");
+}

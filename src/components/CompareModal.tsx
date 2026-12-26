@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeftRight, Minus, Plus, X } from 'lucide-react';
+import { ArrowLeftRight, Minus, Plus, Undo2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { ImageTask, PreviewData } from '../types';
 import { formatBytes, formatLabel, formatRatio } from '../utils/format';
@@ -8,13 +8,26 @@ interface CompareModalProps {
   task: ImageTask | null;
   preview: PreviewData | null;
   loading: boolean;
+  isDesktop?: boolean;
+  isRunning?: boolean;
+  isRestoring?: boolean;
+  onRestore?: (task: ImageTask) => void;
   onClose: () => void;
 }
 
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 4;
 
-export function CompareModal({ task, preview, loading, onClose }: CompareModalProps) {
+export function CompareModal({
+  task,
+  preview,
+  loading,
+  isDesktop = false,
+  isRunning = false,
+  isRestoring = false,
+  onRestore,
+  onClose,
+}: CompareModalProps) {
   const { dict } = useI18n();
   const [split, setSplit] = useState(50);
   const [zoom, setZoom] = useState<'fit' | number>('fit');
@@ -338,6 +351,26 @@ export function CompareModal({ task, preview, loading, onClose }: CompareModalPr
                 <Plus className="h-3 w-3" />
               </button>
             </div>
+
+            {isDesktop && task.canRestore && onRestore && (
+              <button
+                type="button"
+                disabled={isRunning || isRestoring}
+                onClick={() => {
+                  onRestore(task);
+                  onClose();
+                }}
+                className="flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  borderColor: 'var(--warning)',
+                  background: 'var(--warning-soft)',
+                  color: 'var(--warning)',
+                }}
+              >
+                <Undo2 className="h-3.5 w-3.5 shrink-0" />
+                {dict.compare.restoreOriginal}
+              </button>
+            )}
 
             <button
               type="button"

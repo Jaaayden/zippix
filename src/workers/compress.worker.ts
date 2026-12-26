@@ -1,10 +1,17 @@
-import type { EngineCompressOptions, ImageFormat } from '../types';
+import type {
+  AnimationKind,
+  EngineCompressOptions,
+  ImageFormat,
+  TargetFormat,
+} from '../types';
 
 export interface WorkerRequest {
   id: string;
   fileName: string;
   buffer: ArrayBuffer;
   options: EngineCompressOptions;
+  targetFormatOverride?: TargetFormat;
+  skipResize?: boolean;
 }
 
 export type WorkerResponse =
@@ -83,6 +90,7 @@ interface WasmModule {
     height: number,
     resizeJson: string
   ) => { rgba: Uint8Array; width: number; height: number };
+  detect_animation_wasm: (input: Uint8Array, fileName: string) => AnimationKind | null;
   inject_webp_metadata_wasm: (
     webpBytes: Uint8Array,
     originalInput: Uint8Array,
@@ -166,20 +174,26 @@ function strengthToWebpQuality(strength: number): number {
   return table[Math.min(10, Math.max(0, strength))];
 }
 
+function ftypHasAnyBrand(bytes: Uint8Array, targets: string[]): boolean {
+  if (bytes.length < 12) return false;
+  const ftyp = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+  if (ftyp !== 'ftyp') return false;
+  const major = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+  if (targets.includes(major)) return true;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const boxLen = view.getUint32(0, false);
+  const end = boxLen === 0 ? bytes.length : Math.min(boxLen, bytes.length);
+  for (let i = 16; i + 4 <= end; i += 4) {
+    const brand = String.fromCharCode(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+    if (targets.includes(brand)) return true;
+  }
+  return false;
+}
+
 function isAvifFile(bytes: Uint8Array, fileName: string): boolean {
   const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
   if (ext === 'avif') return true;
-  if (bytes.length >= 12) {
-    const ftyp =
-      String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) === 'ftyp';
-    if (ftyp) {
-      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
-      if (brand === 'avif' || brand === 'avis') {
-        return true;
-      }
-    }
-  }
-  return false;
+  return ftypHasAnyBrand(bytes, ['avif', 'avis']);
 }
 
 async function decodeWithBrowser(
@@ -211,17 +225,18 @@ async function decodeWithBrowser(
 function isHeicFile(bytes: Uint8Array, fileName: string): boolean {
   const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
   if (ext === 'heic' || ext === 'heif') return true;
-  if (bytes.length >= 12) {
-    const ftyp =
-      String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) === 'ftyp';
-    if (ftyp) {
-      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
-      if (['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1'].includes(brand)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return ftypHasAnyBrand(bytes, [
+    'heic',
+    'heix',
+    'hevc',
+    'hevx',
+    'heim',
+    'heis',
+    'hevm',
+    'hevs',
+    'mif1',
+    'msf1',
+  ]);
 }
 
 async function encodeLossyWebp(
@@ -290,124 +305,306 @@ function maybeInjectWebpMeta(
   }
 }
 
+function animLabel(kind: AnimationKind): string {
+  switch (kind) {
+    case 'gif':
+      return 'GIF';
+    case 'webp':
+      return 'Animated WebP';
+    case 'apng':
+      return 'APNG';
+    case 'avif':
+      return 'Animated AVIF';
+    case 'heifSequence':
+      return 'Animated HEIF';
+  }
+}
+
+function fmtLabel(fmt: ImageFormat): string {
+  switch (fmt) {
+    case 'jpeg':
+      return 'JPG';
+    case 'png':
+      return 'PNG';
+    case 'webp':
+      return 'WebP';
+    case 'avif':
+      return 'AVIF';
+    case 'gif':
+      return 'GIF';
+    case 'svg':
+      return 'SVG';
+    case 'heic':
+      return 'HEIC';
+  }
+}
+
+function appendNote(existing: string | null | undefined, msg: string): string {
+  return existing && existing.length > 0 ? `${existing}; ${msg}` : msg;
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { id, fileName, buffer, options } = event.data;
+  const { id, fileName, buffer, targetFormatOverride, skipResize } = event.data;
+  const options: EngineCompressOptions = {
+    ...event.data.options,
+    targetFormat: targetFormatOverride ?? event.data.options.targetFormat,
+    resize: skipResize
+      ? { width: null, height: null, keepAspectRatio: true, mode: 'contain' }
+      : event.data.options.resize,
+  };
+  const resizeActive = Boolean(
+    (options.resize.width && options.resize.width > 0) ||
+      (options.resize.height && options.resize.height > 0)
+  );
   const started = performance.now();
   try {
     const wasm = await ensureWasm();
     const input = new Uint8Array(buffer);
-    const heic = isHeicFile(input, fileName);
-    const avif = !heic && isAvifFile(input, fileName);
+    const avif = isAvifFile(input, fileName);
+    const heic = !avif && isHeicFile(input, fileName);
+    const animKind = wasm.detect_animation_wasm(input, fileName);
 
     let result: WasmCompressResult;
 
     if (heic) {
-      if (options.targetFormat === 'heic' || options.targetFormat === 'original') {
-        throw new Error(
-          'Web build does not support HEIC output; choose WebP / JPG / PNG / AVIF'
-        );
-      }
-      const decoded = await decodeHeicWithLibheif(buffer);
-      if (options.targetFormat === 'webp') {
-        const resized = wasm.resize_rgba_wasm(
-          decoded.rgba,
-          decoded.width,
-          decoded.height,
-          JSON.stringify(options.resize)
-        );
-        const rawWebp = await encodeLossyWebp(
-          resized.rgba,
-          resized.width,
-          resized.height,
-          options
-        );
-        const outBytes = maybeInjectWebpMeta(
-          wasm,
-          rawWebp,
-          input,
-          resized.width,
-          resized.height,
-          options
-        );
+      const keepingHeic =
+        options.targetFormat === 'heic' || options.targetFormat === 'original';
+      if (animKind === 'heifSequence' && keepingHeic && !resizeActive) {
+        if (options.mode.kind === 'targetSize' && input.byteLength > options.mode.maxBytes) {
+          throw new Error(
+            `Cannot compress to target size (target ${options.mode.maxBytes} B, smallest ~${input.byteLength} B)`
+          );
+        }
         result = {
-          bytes: outBytes,
+          bytes: input,
           inputFormat: 'heic',
-          outputFormat: 'webp',
-          originalWidth: decoded.width,
-          originalHeight: decoded.height,
-          outputWidth: resized.width,
-          outputHeight: resized.height,
-          skippedNoSavings: false,
-          note: null,
+          outputFormat: 'heic',
+          originalWidth: 0,
+          originalHeight: 0,
+          outputWidth: 0,
+          outputHeight: 0,
+          skippedNoSavings: true,
+          note: 'Animated HEIF kept unchanged (animation re-encoding unsupported)',
         };
+      } else if (keepingHeic) {
+        if (animKind === 'heifSequence' && resizeActive) {
+          const decoded = await decodeHeicWithLibheif(buffer);
+          const resized = wasm.resize_rgba_wasm(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            JSON.stringify(options.resize)
+          );
+          if (resized.width === decoded.width && resized.height === decoded.height) {
+            if (options.mode.kind === 'targetSize' && input.byteLength > options.mode.maxBytes) {
+              throw new Error(
+                `Cannot compress to target size (target ${options.mode.maxBytes} B, smallest ~${input.byteLength} B)`
+              );
+            }
+            result = {
+              bytes: input,
+              inputFormat: 'heic',
+              outputFormat: 'heic',
+              originalWidth: decoded.width,
+              originalHeight: decoded.height,
+              outputWidth: decoded.width,
+              outputHeight: decoded.height,
+              skippedNoSavings: true,
+              note: 'Animated HEIF kept unchanged (animation re-encoding unsupported)',
+            };
+          } else {
+            throw new Error(
+              'Web build does not support HEIC output; choose WebP / JPG / PNG / AVIF'
+            );
+          }
+        } else {
+          throw new Error(
+            'Web build does not support HEIC output; choose WebP / JPG / PNG / AVIF'
+          );
+        }
       } else {
-        result = wasm.compress_rgba_with_source_wasm(
-          decoded.rgba,
-          decoded.width,
-          decoded.height,
-          'heic',
-          input,
-          true,
-          JSON.stringify(options)
-        );
+        const decoded = await decodeHeicWithLibheif(buffer);
+        if (options.targetFormat === 'webp') {
+          const resized = wasm.resize_rgba_wasm(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            JSON.stringify(options.resize)
+          );
+          const rawWebp = await encodeLossyWebp(
+            resized.rgba,
+            resized.width,
+            resized.height,
+            options
+          );
+          const outBytes = maybeInjectWebpMeta(
+            wasm,
+            rawWebp,
+            input,
+            resized.width,
+            resized.height,
+            options
+          );
+          result = {
+            bytes: outBytes,
+            inputFormat: 'heic',
+            outputFormat: 'webp',
+            originalWidth: decoded.width,
+            originalHeight: decoded.height,
+            outputWidth: resized.width,
+            outputHeight: resized.height,
+            skippedNoSavings: false,
+            note:
+              animKind === 'heifSequence'
+                ? 'Animated HEIF first frame converted to WebP'
+                : null,
+          };
+        } else {
+          const out = wasm.compress_rgba_with_source_wasm(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            'heic',
+            input,
+            true,
+            JSON.stringify(options)
+          );
+          const note =
+            animKind === 'heifSequence'
+              ? appendNote(
+                  out.note,
+                  `Animated HEIF first frame converted to ${fmtLabel(out.outputFormat)}`
+                )
+              : out.note;
+          result = { ...out, note };
+        }
       }
     } else if (avif) {
-      const decoded = await decodeWithBrowser(buffer, 'image/avif');
-      if (
-        options.targetFormat === 'webp' &&
-        !(options.mode.kind === 'strength' && options.mode.value === 0)
-      ) {
-        const resized = wasm.resize_rgba_wasm(
-          decoded.rgba,
-          decoded.width,
-          decoded.height,
-          JSON.stringify(options.resize)
-        );
-        const rawWebp = await encodeLossyWebp(
-          resized.rgba,
-          resized.width,
-          resized.height,
-          options
-        );
-        const outBytes = maybeInjectWebpMeta(
-          wasm,
-          rawWebp,
-          input,
-          resized.width,
-          resized.height,
-          { ...options, preserveIcc: false }
-        );
+      const keepingAvif =
+        options.targetFormat === 'original' || options.targetFormat === 'avif';
+      if (animKind === 'avif' && keepingAvif && !resizeActive) {
+        if (options.mode.kind === 'targetSize' && input.byteLength > options.mode.maxBytes) {
+          throw new Error(
+            `Cannot compress to target size (target ${options.mode.maxBytes} B, smallest ~${input.byteLength} B)`
+          );
+        }
+        const decoded = await decodeWithBrowser(buffer, 'image/avif').catch(() => ({
+          width: 0,
+          height: 0,
+        }));
         result = {
-          bytes: outBytes,
+          bytes: input,
           inputFormat: 'avif',
-          outputFormat: 'webp',
+          outputFormat: 'avif',
           originalWidth: decoded.width,
           originalHeight: decoded.height,
-          outputWidth: resized.width,
-          outputHeight: resized.height,
-          skippedNoSavings: false,
-          note: null,
+          outputWidth: decoded.width,
+          outputHeight: decoded.height,
+          skippedNoSavings: true,
+          note: 'Animated AVIF kept unchanged (animation re-encoding unsupported)',
         };
       } else {
-        const out = wasm.compress_rgba_with_source_wasm(
-          decoded.rgba,
-          decoded.width,
-          decoded.height,
-          'avif',
-          input,
-          false,
-          JSON.stringify(options)
-        );
-        const noResize =
-          out.originalWidth === out.outputWidth &&
-          out.originalHeight === out.outputHeight;
-        const skipped =
-          options.targetFormat === 'original' &&
-          noResize &&
-          out.bytes.byteLength >= input.byteLength;
-        result = skipped
-          ? { ...out, bytes: input, skippedNoSavings: true }
-          : out;
+        const decoded = await decodeWithBrowser(buffer, 'image/avif');
+        const preResized =
+          animKind === 'avif' && keepingAvif
+            ? wasm.resize_rgba_wasm(
+                decoded.rgba,
+                decoded.width,
+                decoded.height,
+                JSON.stringify(options.resize)
+              )
+            : null;
+        if (
+          preResized &&
+          preResized.width === decoded.width &&
+          preResized.height === decoded.height
+        ) {
+          if (options.mode.kind === 'targetSize' && input.byteLength > options.mode.maxBytes) {
+            throw new Error(
+              `Cannot compress to target size (target ${options.mode.maxBytes} B, smallest ~${input.byteLength} B)`
+            );
+          }
+          result = {
+            bytes: input,
+            inputFormat: 'avif',
+            outputFormat: 'avif',
+            originalWidth: decoded.width,
+            originalHeight: decoded.height,
+            outputWidth: decoded.width,
+            outputHeight: decoded.height,
+            skippedNoSavings: true,
+            note: 'Animated AVIF kept unchanged (animation re-encoding unsupported)',
+          };
+        } else if (
+          options.targetFormat === 'webp' &&
+          !(options.mode.kind === 'strength' && options.mode.value === 0)
+        ) {
+          const resized = wasm.resize_rgba_wasm(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            JSON.stringify(options.resize)
+          );
+          const rawWebp = await encodeLossyWebp(
+            resized.rgba,
+            resized.width,
+            resized.height,
+            options
+          );
+          const outBytes = maybeInjectWebpMeta(
+            wasm,
+            rawWebp,
+            input,
+            resized.width,
+            resized.height,
+            { ...options, preserveIcc: false }
+          );
+          result = {
+            bytes: outBytes,
+            inputFormat: 'avif',
+            outputFormat: 'webp',
+            originalWidth: decoded.width,
+            originalHeight: decoded.height,
+            outputWidth: resized.width,
+            outputHeight: resized.height,
+            skippedNoSavings: false,
+            note:
+              animKind === 'avif'
+                ? 'Animated AVIF first frame converted to WebP'
+                : null,
+          };
+        } else {
+          const out = wasm.compress_rgba_with_source_wasm(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            'avif',
+            input,
+            false,
+            JSON.stringify(options)
+          );
+          const noResize =
+            out.originalWidth === out.outputWidth &&
+            out.originalHeight === out.outputHeight;
+          const skipped =
+            keepingAvif &&
+            noResize &&
+            out.bytes.byteLength >= input.byteLength;
+          let note = out.note;
+          if (animKind === 'avif') {
+            if (!keepingAvif && out.outputFormat !== 'avif') {
+              note = appendNote(
+                note,
+                `Animated AVIF first frame converted to ${fmtLabel(out.outputFormat)}`
+              );
+            } else if (!noResize) {
+              note = appendNote(note, 'Animated AVIF resized to first frame only');
+            }
+          }
+          result = skipped
+            ? { ...out, bytes: input, skippedNoSavings: true, note }
+            : { ...out, note };
+        }
       }
     } else if (
       options.targetFormat === 'webp' ||
@@ -416,7 +613,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           (input.length >= 12 &&
             String.fromCharCode(input[8], input[9], input[10], input[11]) === 'WEBP')))
     ) {
-      if (options.mode.kind === 'strength' && options.mode.value === 0) {
+      const keepingWebp =
+        options.targetFormat === 'original' || options.targetFormat === 'webp';
+      if (animKind === 'webp' && keepingWebp && !resizeActive) {
+        result = wasm.compress_bytes_wasm(input, fileName, JSON.stringify(options));
+      } else if (options.mode.kind === 'strength' && options.mode.value === 0) {
         result = wasm.compress_bytes_wasm(input, fileName, JSON.stringify(options));
       } else {
         const decoded = wasm.decode_and_resize_rgba(
@@ -424,39 +625,71 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           fileName,
           JSON.stringify(options.resize)
         );
-        const rawWebp = await encodeLossyWebp(
-          decoded.rgba,
-          decoded.outputWidth,
-          decoded.outputHeight,
-          options
-        );
-        const outBytes = maybeInjectWebpMeta(
-          wasm,
-          rawWebp,
-          input,
-          decoded.outputWidth,
-          decoded.outputHeight,
-          options
-        );
         const noResize =
           decoded.originalWidth === decoded.outputWidth &&
           decoded.originalHeight === decoded.outputHeight;
-        const skipped =
-          options.targetFormat === 'original' &&
-          noResize &&
-          outBytes.byteLength >= input.byteLength;
-        result = {
-          bytes: skipped ? input : outBytes,
-          inputFormat: decoded.inputFormat,
-          outputFormat: 'webp',
-          originalWidth: decoded.originalWidth,
-          originalHeight: decoded.originalHeight,
-          outputWidth: decoded.outputWidth,
-          outputHeight: decoded.outputHeight,
-          skippedNoSavings: skipped,
-          note:
-            decoded.inputFormat === 'gif' ? 'GIF first frame converted to WebP' : null,
-        };
+        if (
+          animKind === 'webp' &&
+          decoded.inputFormat === 'webp' &&
+          keepingWebp &&
+          noResize
+        ) {
+          if (options.mode.kind === 'targetSize' && input.byteLength > options.mode.maxBytes) {
+            throw new Error(
+              `Cannot compress to target size (target ${options.mode.maxBytes} B, smallest ~${input.byteLength} B)`
+            );
+          }
+          result = {
+            bytes: input,
+            inputFormat: 'webp',
+            outputFormat: 'webp',
+            originalWidth: decoded.originalWidth,
+            originalHeight: decoded.originalHeight,
+            outputWidth: decoded.originalWidth,
+            outputHeight: decoded.originalHeight,
+            skippedNoSavings: true,
+            note: 'Animated WebP kept unchanged (animation re-encoding unsupported)',
+          };
+        } else {
+          const rawWebp = await encodeLossyWebp(
+            decoded.rgba,
+            decoded.outputWidth,
+            decoded.outputHeight,
+            options
+          );
+          const outBytes = maybeInjectWebpMeta(
+            wasm,
+            rawWebp,
+            input,
+            decoded.outputWidth,
+            decoded.outputHeight,
+            options
+          );
+          const skipped =
+            (options.targetFormat === 'original' ||
+              options.targetFormat === decoded.inputFormat) &&
+            noResize &&
+            outBytes.byteLength >= input.byteLength;
+          let note: string | null = null;
+          if (animKind) {
+            if (decoded.inputFormat !== 'webp') {
+              note = `${animLabel(animKind)} first frame converted to WebP`;
+            } else if (!noResize) {
+              note = `${animLabel(animKind)} resized to first frame only`;
+            }
+          }
+          result = {
+            bytes: skipped ? input : outBytes,
+            inputFormat: decoded.inputFormat,
+            outputFormat: 'webp',
+            originalWidth: decoded.originalWidth,
+            originalHeight: decoded.originalHeight,
+            outputWidth: decoded.outputWidth,
+            outputHeight: decoded.outputHeight,
+            skippedNoSavings: skipped,
+            note,
+          };
+        }
       }
     } else {
       result = wasm.compress_bytes_wasm(input, fileName, JSON.stringify(options));

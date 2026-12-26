@@ -19,16 +19,37 @@ export function getDict(lang: Language): TranslationDict {
   return DICTS[lang] ?? en;
 }
 
+function localizeSingleNote(part: string, dict: TranslationDict): string {
+  const svgMatch = part.match(/^SVG rasterized to (.+)$/);
+  if (svgMatch) return dict.notes.svgRasterized(svgMatch[1]);
+  const gifMatch = part.match(/^GIF first frame converted to (.+)$/);
+  if (gifMatch) return dict.notes.gifFirstFrame(gifMatch[1]);
+  const keptMatch = part.match(/^(.+) kept unchanged \(animation re-encoding unsupported\)$/);
+  if (keptMatch) return dict.notes.animatedKeptUnchanged(keptMatch[1]);
+  const animFirstMatch = part.match(/^(.+) first frame converted to (.+)$/);
+  if (animFirstMatch) return dict.notes.animatedFirstFrame(animFirstMatch[1], animFirstMatch[2]);
+  const animResizeMatch = part.match(/^(.+) resized to first frame only$/);
+  if (animResizeMatch) return dict.notes.animatedResizedFirstFrame(animResizeMatch[1]);
+  if (part === 'Transparency flattened onto white for JPG') {
+    return dict.notes.transparencyFlattened;
+  }
+  const uniqueMatch = part.match(/^Saved as (.+) to avoid overwriting existing file$/);
+  if (uniqueMatch) return dict.notes.savedAsUnique(uniqueMatch[1]);
+  if (part === 'Animated image skipped (kept untouched)') {
+    return dict.notes.animatedSkipped;
+  }
+  return part;
+}
+
 export function localizeNote(
   note: string | undefined,
   dict: TranslationDict
 ): string | undefined {
   if (!note) return undefined;
-  const svgMatch = note.match(/^SVG rasterized to (.+)$/);
-  if (svgMatch) return dict.notes.svgRasterized(svgMatch[1]);
-  const gifMatch = note.match(/^GIF first frame converted to (.+)$/);
-  if (gifMatch) return dict.notes.gifFirstFrame(gifMatch[1]);
-  return note;
+  return note
+    .split('; ')
+    .map((part) => localizeSingleNote(part, dict))
+    .join('; ');
 }
 
 export function formatUpdateError(err: unknown, dict: TranslationDict): string {

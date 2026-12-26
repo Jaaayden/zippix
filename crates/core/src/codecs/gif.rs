@@ -6,9 +6,22 @@ use rgb::FromSlice;
 use crate::resize::resize_image;
 use crate::{CompressOptions, CompressOutcome, CompressionMode, DecodedImage, ImageFormat, ZippixError};
 
+const MAX_GIF_DIM: u32 = u16::MAX as u32;
+const MAX_GIF_FRAMES: usize = 2000;
+const MAX_GIF_CANVAS_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
 struct ComposedFrame {
     rgba: Vec<u8>,
     delay: u16,
+}
+
+fn check_gif_dims(width: u32, height: u32, ctx: &str) -> Result<(), ZippixError> {
+    if width == 0 || height == 0 || width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err(ZippixError::Encode(format!(
+            "GIF {ctx} dimensions out of range (1..={MAX_GIF_DIM}): got {width}x{height}"
+        )));
+    }
+    Ok(())
 }
 
 fn decode_all_frames(input: &[u8]) -> Result<(u32, u32, Vec<ComposedFrame>, Repeat), ZippixError> {
@@ -20,15 +33,44 @@ fn decode_all_frames(input: &[u8]) -> Result<(u32, u32, Vec<ComposedFrame>, Repe
 
     let width = decoder.width() as u32;
     let height = decoder.height() as u32;
+    if width == 0 || height == 0 || width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err(ZippixError::Decode(format!(
+            "GIF dimensions out of range (1..={MAX_GIF_DIM}): got {width}x{height}"
+        )));
+    }
     let repeat = decoder.repeat();
-    let canvas_len = (width as usize) * (height as usize) * 4;
+    let canvas_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| ZippixError::Decode("GIF canvas buffer size overflow".into()))?;
+    if canvas_len > MAX_GIF_CANVAS_TOTAL_BYTES {
+        return Err(ZippixError::Decode(format!(
+            "GIF canvas exceeds memory limit ({}x{})",
+            width, height
+        )));
+    }
     let mut canvas = vec![0u8; canvas_len];
     let mut frames = Vec::new();
+    let mut cumulative_bytes = 0usize;
 
     while let Some(frame) = decoder
         .read_next_frame()
         .map_err(|e| ZippixError::Decode(format!("GIF frame read failed: {e}")))?
     {
+        if frames.len() >= MAX_GIF_FRAMES {
+            return Err(ZippixError::Decode(format!(
+                "GIF exceeds frame limit ({MAX_GIF_FRAMES} frames)"
+            )));
+        }
+        cumulative_bytes = cumulative_bytes
+            .checked_add(canvas_len)
+            .ok_or_else(|| ZippixError::Decode("GIF frame memory overflow".into()))?;
+        if cumulative_bytes > MAX_GIF_CANVAS_TOTAL_BYTES {
+            return Err(ZippixError::Decode(
+                "GIF decoded frames exceed memory limit (512 MiB)".into(),
+            ));
+        }
+
         let prev_canvas = if frame.dispose == DisposalMethod::Previous {
             Some(canvas.clone())
         } else {
@@ -107,6 +149,20 @@ pub fn decode_first_frame(input: &[u8]) -> Result<DecodedImage, ZippixError> {
 
     let width = decoder.width() as u32;
     let height = decoder.height() as u32;
+    if width == 0 || height == 0 || width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err(ZippixError::Decode(format!(
+            "GIF dimensions out of range (1..={MAX_GIF_DIM}): got {width}x{height}"
+        )));
+    }
+    let canvas_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| ZippixError::Decode("GIF canvas buffer size overflow".into()))?;
+    if canvas_len > MAX_GIF_CANVAS_TOTAL_BYTES {
+        return Err(ZippixError::Decode(format!(
+            "GIF canvas exceeds memory limit ({width}x{height})"
+        )));
+    }
     let Some(frame) = decoder
         .read_next_frame()
         .map_err(|e| ZippixError::Decode(format!("GIF frame read failed: {e}")))?
@@ -114,7 +170,7 @@ pub fn decode_first_frame(input: &[u8]) -> Result<DecodedImage, ZippixError> {
         return Err(ZippixError::Decode("GIF contains no image frames".into()));
     };
 
-    let mut canvas = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut canvas = vec![0u8; canvas_len];
     let left = frame.left as usize;
     let top = frame.top as usize;
     let fw = frame.width as usize;
@@ -217,6 +273,7 @@ fn quantize_rgba_to_gif_frame(
 }
 
 pub fn encode_single_frame(img: &DecodedImage, strength: u8) -> Result<Vec<u8>, ZippixError> {
+    check_gif_dims(img.width, img.height, "encode")?;
     let mut out = Vec::new();
     {
         let mut encoder = Encoder::new(&mut out, img.width as u16, img.height as u16, &[])
@@ -282,6 +339,7 @@ pub(crate) fn compress_animated_with_thumbnail(
             out_w = first.width;
             out_h = first.height;
         }
+        check_gif_dims(out_w, out_h, "output")?;
 
         let mut encoder = Encoder::new(&mut encoded, out_w as u16, out_h as u16, &[])
             .map_err(|e| ZippixError::Encode(format!("GIF encoder init failed: {e}")))?;

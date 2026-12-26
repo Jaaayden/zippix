@@ -1,5 +1,7 @@
 import type {
+  AnimationKind,
   AppSettings,
+  BatchTaskOverride,
   EngineCompressOptions,
   ImageFormat,
   ImageTask,
@@ -69,13 +71,21 @@ export function scanWebFiles(_files: FileList | File[]): ScannedWebFile[] {
   return [];
 }
 
+export async function detectWebFileAnimation(
+  _file: File,
+  _format: ImageFormat
+): Promise<AnimationKind | null> {
+  return null;
+}
+
 export const webWorkerPool = {
   run: async (
     _tasks: ImageTask[],
     _options: EngineCompressOptions,
     _suffix: string,
     _maxWorkers: number,
-    _callbacks: WebBatchCallbacks
+    _callbacks: WebBatchCallbacks,
+    _taskOverrides?: Map<string, BatchTaskOverride>
   ): Promise<void> => {},
   cancel: (): void => {},
 };

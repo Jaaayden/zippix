@@ -9,6 +9,8 @@ use tauri::http::{header, Request, Response, StatusCode};
 use tauri::UriSchemeResponder;
 use zippix_core::{detect_format, make_thumbnail_jpeg, ImageFormat};
 
+use crate::io::normalize_path_key;
+
 pub const THUMBNAIL_MAX_DIM: u32 = 96;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB soft cap
 const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB cap for fallback decoding
@@ -30,7 +32,7 @@ pub struct ThumbStore {
     next_id: Arc<AtomicU64>,
     generation: Arc<AtomicU64>,
     id_to_path: Arc<RwLock<HashMap<u64, PathBuf>>>,
-    path_to_id: Arc<RwLock<HashMap<PathBuf, u64>>>,
+    path_to_id: Arc<RwLock<HashMap<String, u64>>>,
     cache: Arc<RwLock<HashMap<u64, Option<CachedThumbnail>>>>,
     cache_bytes: Arc<AtomicUsize>,
     ondemand_pool: Arc<rayon::ThreadPool>,
@@ -69,18 +71,19 @@ impl ThumbStore {
     }
 
     pub fn register_path(&self, path: &Path) -> u64 {
+        let key = normalize_path_key(path);
         if let Ok(map) = self.path_to_id.read() {
-            if let Some(&id) = map.get(path) {
+            if let Some(&id) = map.get(&key) {
                 return id;
             }
         }
         let mut p2i = self.path_to_id.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(&id) = p2i.get(path) {
+        if let Some(&id) = p2i.get(&key) {
             return id;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let owned = path.to_path_buf();
-        p2i.insert(owned.clone(), id);
+        p2i.insert(key, id);
         drop(p2i);
 
         let mut i2p = self.id_to_path.write().unwrap_or_else(|e| e.into_inner());
@@ -89,7 +92,8 @@ impl ThumbStore {
     }
 
     pub fn lookup_id(&self, path: &Path) -> Option<u64> {
-        self.path_to_id.read().ok().and_then(|m| m.get(path).copied())
+        let key = normalize_path_key(path);
+        self.path_to_id.read().ok().and_then(|m| m.get(&key).copied())
     }
 
     pub fn has_cached(&self, id: u64) -> bool {

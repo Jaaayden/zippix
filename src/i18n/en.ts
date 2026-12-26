@@ -36,6 +36,15 @@ export const en = {
     showFailed: (count: number) => `${count} failed · Show`,
     showAll: 'Show all',
     emptyFiltered: 'No items match the current filter.',
+    select: 'Select',
+    doneSelecting: 'Done',
+    selectAllInView: 'Select all in view',
+    selectedCount: (total: number, inView: number) =>
+      inView !== total ? `${total} selected (${inView} in view)` : `${total} selected`,
+    restoreSelected: (count: number) => `Restore (${count})`,
+    recompressSelected: (count: number) => `Recompress (${count})`,
+    removeSelected: (count: number) => `Remove (${count})`,
+    clearSelection: 'Clear selection',
   },
   summary: {
     completed: (done: number, total: number) => `${done} / ${total} completed`,
@@ -58,10 +67,12 @@ export const en = {
     cancelled: 'Cancelled',
     optimal: 'Optimal',
     failed: 'Failed',
+    restored: 'Restored',
     compare: 'Compare before & after',
     reveal: 'Show in folder',
     download: 'Download',
     recompress: 'Recompress',
+    restore: 'Restore original',
     remove: 'Remove',
   },
   controls: {
@@ -90,9 +101,9 @@ export const en = {
     clickToChooseDir: 'Click to choose output folder',
     suffix: 'Suffix',
     suffixExample: (name: string) => `Example: ${name}`,
-    overwriteWarn: 'Atomic replace (keeps backup for Recompress)',
+    overwriteWarn: 'Atomic replace (in-session restore; old format goes to Trash)',
     overwriteWarnTitle:
-      'Atomically replaces originals while keeping in-session backups for Recompress',
+      'Atomically replaces originals, keeps in-session backups for Restore & Recompress, and moves replaced originals to Trash / Recycle Bin when format changes',
     heicDisabledDesktop:
       'HEIC encoding is not bundled on this platform (native on macOS)',
     heicDisabledWeb:
@@ -177,6 +188,38 @@ export const en = {
     zoomIn: 'Zoom in',
     zoomOut: 'Zoom out',
     panHint: 'Drag to pan · Drag divider to compare',
+    restoreOriginal: 'Restore original',
+  },
+  animatedModal: {
+    title: (count: number) =>
+      count === 1
+        ? 'Animated image detected'
+        : `${count} animated images detected`,
+    description:
+      'Your current output settings will discard animation and keep only the first frame for the following files:',
+    overwriteWarning:
+      'Overwrite mode is enabled — originals will be replaced (in-session restore stays available, and replaced files with a changed extension go to Trash / Recycle Bin).',
+    moreFiles: (count: number) => `+${count} more animated file(s)`,
+    keepFormat: 'Keep animated format (Recommended)',
+    keepFormatDesc:
+      'Keep these files in their original format (GIF stays animated; other animated formats stay untouched).',
+    skipAnimated: 'Skip animated images',
+    skipAnimatedDesc:
+      'Leave animated images untouched and process only static images.',
+    convertFirstFrame: 'Convert first frame anyway',
+    convertFirstFrameDesc:
+      'Convert/resize using only the first frame (remaining frames will be dropped).',
+    cancel: 'Cancel',
+  },
+  riskConfirmModal: {
+    titleClose: 'Unresolved attention items',
+    titleClear: 'Clear list with unresolved items?',
+    titleClearCompleted: 'Clear completed items with unresolved notices?',
+    description: (count: number) =>
+      `${count} overwritten item(s) have warnings or conversion notices and have not been restored yet. In-session backups will be discarded if you proceed.`,
+    reviewAttention: 'Review Attention items',
+    closeAnyway: 'Close anyway',
+    clearAnyway: 'Clear anyway',
   },
   errors: {
     updateManifestMissing:
@@ -185,10 +228,21 @@ export const en = {
       'Network error. Check your connection or proxy settings and try again.',
     missingFileData: 'Missing original file data',
     workerError: 'Worker execution failed',
+    directoryWriteFailed: (err: string) => `Failed to write to folder: ${err}`,
   },
   notes: {
     svgRasterized: (fmt: string) => `SVG rasterized to ${fmt}`,
     gifFirstFrame: (fmt: string) => `GIF first frame converted to ${fmt}`,
+    animatedKeptUnchanged: (label: string) =>
+      `${label} kept unchanged (animation re-encoding unsupported)`,
+    animatedFirstFrame: (label: string, fmt: string) =>
+      `${label} first frame converted to ${fmt}`,
+    animatedResizedFirstFrame: (label: string) =>
+      `${label} resized to first frame only`,
+    transparencyFlattened: 'Transparency flattened onto white for JPG',
+    savedAsUnique: (name: string) =>
+      `Saved as ${name} to avoid overwriting existing file`,
+    animatedSkipped: 'Animated image skipped (kept untouched)',
   },
 };
 
@@ -226,6 +280,14 @@ export type TranslationDict = {
     showFailed: (count: number) => string;
     showAll: string;
     emptyFiltered: string;
+    select: string;
+    doneSelecting: string;
+    selectAllInView: string;
+    selectedCount: (total: number, inView: number) => string;
+    restoreSelected: (count: number) => string;
+    recompressSelected: (count: number) => string;
+    removeSelected: (count: number) => string;
+    clearSelection: string;
   };
   summary: {
     completed: (done: number, total: number) => string;
@@ -247,10 +309,12 @@ export type TranslationDict = {
     cancelled: string;
     optimal: string;
     failed: string;
+    restored: string;
     compare: string;
     reveal: string;
     download: string;
     recompress: string;
+    restore: string;
     remove: string;
   };
   controls: {
@@ -358,15 +422,45 @@ export type TranslationDict = {
     zoomIn: string;
     zoomOut: string;
     panHint: string;
+    restoreOriginal: string;
+  };
+  animatedModal: {
+    title: (count: number) => string;
+    description: string;
+    overwriteWarning: string;
+    moreFiles: (count: number) => string;
+    keepFormat: string;
+    keepFormatDesc: string;
+    skipAnimated: string;
+    skipAnimatedDesc: string;
+    convertFirstFrame: string;
+    convertFirstFrameDesc: string;
+    cancel: string;
+  };
+  riskConfirmModal: {
+    titleClose: string;
+    titleClear: string;
+    titleClearCompleted: string;
+    description: (count: number) => string;
+    reviewAttention: string;
+    closeAnyway: string;
+    clearAnyway: string;
   };
   errors: {
     updateManifestMissing: string;
     updateNetwork: string;
     missingFileData: string;
     workerError: string;
+    directoryWriteFailed: (err: string) => string;
   };
   notes: {
     svgRasterized: (fmt: string) => string;
     gifFirstFrame: (fmt: string) => string;
+    animatedKeptUnchanged: (label: string) => string;
+    animatedFirstFrame: (label: string, fmt: string) => string;
+    animatedResizedFirstFrame: (label: string) => string;
+    transparencyFlattened: string;
+    savedAsUnique: (name: string) => string;
+    animatedSkipped: string;
   };
 };

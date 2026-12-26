@@ -300,6 +300,15 @@ mod macos_imageio {
         }
     }
 
+    struct ScopedCgImage(CGImageRef);
+    impl Drop for ScopedCgImage {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGImageRelease(self.0) };
+            }
+        }
+    }
+
     pub fn decode(input: &[u8]) -> Result<DecodedImage, ZippixError> {
         Ok(decode_with_icc(input)?.0)
     }
@@ -512,10 +521,11 @@ mod macos_imageio {
             if cg_img.is_null() {
                 return Err(ZippixError::Encode("Failed to create CGImage".into()));
             }
+            // Guard ensures cg_img is released BEFORE `premul` is dropped on any path.
+            let _img_guard = ScopedCgImage(cg_img);
 
             let out_data = CFDataCreateMutable(ptr::null(), 0);
             if out_data.is_null() {
-                CGImageRelease(cg_img);
                 return Err(ZippixError::Encode(
                     "Failed to create output buffer".into(),
                 ));
@@ -526,14 +536,12 @@ mod macos_imageio {
             let uti =
                 CFStringCreateWithCString(ptr::null(), uti_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
             if uti.is_null() {
-                CGImageRelease(cg_img);
                 return Err(ZippixError::Encode("Failed to create HEIC UTI".into()));
             }
             let _uti_guard = ScopedCf(uti);
 
             let dest = CGImageDestinationCreateWithData(out_data, uti, 1, ptr::null());
             if dest.is_null() {
-                CGImageRelease(cg_img);
                 return Err(ZippixError::Encode(
                     "System cannot create HEIC encoding destination".into(),
                 ));
@@ -615,7 +623,8 @@ mod macos_imageio {
 
             CGImageDestinationAddImage(dest, cg_img, props);
             let ok = CGImageDestinationFinalize(dest);
-            CGImageRelease(cg_img);
+            drop(_img_guard);
+            drop(premul);
 
             if !ok {
                 return Err(ZippixError::Encode(
