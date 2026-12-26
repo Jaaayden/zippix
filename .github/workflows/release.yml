@@ -63,7 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-15
             args: --target aarch64-apple-darwin
             features: ''
             cli_target: aarch64-apple-darwin
@@ -91,7 +91,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -100,6 +100,33 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libheif-dev pkg-config nasm
+
+      - name: Prepare Windows vcpkg cache metadata
+        id: vcpkg-meta
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $vcpkgSha = try { (git -C $vcpkg rev-parse --short HEAD 2>$null).Trim() } catch { "" }
+          if (-not $vcpkgSha) { $vcpkgSha = "nogit" }
+          $img = if ($env:ImageVersion) { $env:ImageVersion } else { "unknown" }
+          $cacheDir = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          echo "VCPKG_ROOT=$vcpkg" >> $env:GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV
+          echo "VCPKGRS_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$cacheDir" >> $env:GITHUB_ENV
+          echo "cache_dir=$cacheDir" >> $env:GITHUB_OUTPUT
+          echo "cache_key=vcpkg-libheif-x64-windows-static-$img-$vcpkgSha" >> $env:GITHUB_OUTPUT
+
+      - name: Cache Windows vcpkg binary archives
+        if: matrix.platform == 'windows-latest'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg-meta.outputs.cache_dir }}
+          key: ${{ steps.vcpkg-meta.outputs.cache_key }}
+          restore-keys: |
+            vcpkg-libheif-x64-windows-static-
 
       - name: Install Windows dependencies (nasm & libheif via vcpkg)
         if: matrix.platform == 'windows-latest'
@@ -112,14 +139,12 @@ jobs:
               echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
             }
           }
-          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          echo "VCPKG_ROOT=$vcpkg" >> $env:GITHUB_ENV
-          echo "VCPKG_DEFAULT_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV
-          echo "VCPKGRS_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV
-          & "$vcpkg\vcpkg.exe" install libheif --triplet x64-windows-static
+          & "$env:VCPKG_ROOT\vcpkg.exe" install libheif --triplet x64-windows-static
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$vcpkg\vcpkg.exe" integrate install
+          & "$env:VCPKG_ROOT\vcpkg.exe" integrate install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archiveCount = (Get-ChildItem -Recurse $env:VCPKG_DEFAULT_BINARY_CACHE -File -ErrorAction SilentlyContinue | Measure-Object).Count
+          Write-Host "vcpkg binary cache archive files: $archiveCount"
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -144,7 +169,7 @@ jobs:
           CLI_TARGET: ${{ matrix.cli_target }}
         run: |
           cargo build --release -p zippix-cli ${{ matrix.args }} ${{ matrix.features }}
-          if [ "${{ matrix.platform }}" = "macos-latest" ]; then
+          if [ "${{ runner.os }}" = "macOS" ]; then
             BIN="target/${CLI_TARGET}/release/zippix"
           else
             BIN="target/release/zippix"
