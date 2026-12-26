@@ -1,7 +1,7 @@
 declare const __APP_TARGET__: 'desktop' | 'web';
 declare const __APP_VERSION__: string;
 
-export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.2.1';
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2026.12.0';
 
 export function isTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false;
